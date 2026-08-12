@@ -1,0 +1,376 @@
+# Month 2 Learning Plan: dbt + Airflow + Modern Batch Pipelines
+
+**Domain:** Healthcare enrollment (same data as Month 1 Postgres pipeline)  
+**Goal:** Rebuild as a production-grade ELT pipeline using dbt + Snowflake, then orchestrate with Airflow  
+**Approach:** For each step — what it is, why we use it, where to learn more, then how to implement it
+
+---
+
+## Ground Rules
+
+- You will not be handed finished code. Each step tells you *what* and *why*, then you build it.
+- Every concept maps to something you already built in Postgres — that comparison is the learning.
+- "Production-ready" means: tested, documented, idempotent, observable, and recoverable from failure.
+
+---
+
+## Phase 1: dbt + Snowflake Foundation (Week 1)
+
+### Step 1.1 — Set up Snowflake
+
+**What it is:** A cloud data warehouse. Compute and storage are separated — you pay for queries run, not a server sitting idle. This is the fundamental shift from running Postgres in Docker.
+
+**Why we use it:** Industry standard for analytics engineering. dbt was built alongside Snowflake-style warehouses. Free trial gives you $400 credits — more than enough for this project.
+
+**Learn more:** [Snowflake free trial + architecture overview](https://docs.snowflake.com/en/user-guide/intro-key-concepts)
+
+**Steps to implement:**
+1. Create a Snowflake trial account at snowflake.com
+2. Create a database called `HEALTHCARE`
+3. Create schemas: `RAW`, `STAGING`, `DIMENSIONS`, `FACTS`, `MARTS`
+4. Create a warehouse (compute): `TRANSFORMING` (X-Small is fine)
+5. Create a role and user for dbt: `DBT_ROLE`, `DBT_USER` with appropriate grants
+6. Note down: account identifier, warehouse name, database, role, user, password — you'll need these for dbt
+
+---
+
+### Step 1.2 — Initialize the dbt project
+
+**What it is:** dbt (data build tool) turns SELECT statements into a transformation pipeline. Instead of stored procedures you write `.sql` files. dbt handles the `CREATE TABLE AS`, dependency ordering, and testing.
+
+**Why we use it:** It separates transformation logic from orchestration. Every model is testable, documented, and version-controlled. The `ref()` function is what makes it a DAG instead of a pile of scripts.
+
+**Learn more:** [dbt project structure](https://docs.getdbt.com/docs/build/projects) | [Why dbt](https://www.getdbt.com/blog/what-exactly-is-dbt)
+
+**Steps to implement:**
+1. `pip install dbt-snowflake` in a new virtual env inside `healthcare_dbt/`
+2. `dbt init healthcare_dbt` — walk through the prompts, point it at Snowflake
+3. Understand the generated structure: `models/`, `tests/`, `macros/`, `snapshots/`, `seeds/`, `dbt_project.yml`, `profiles.yml`
+4. Run `dbt debug` — green across the board means your connection works
+5. Run `dbt run` on the example model, then `dbt test` on it — see what passes
+
+---
+
+### Step 1.3 — Load raw data into Snowflake
+
+**What it is:** The "E" in ELT. Raw data lands in Snowflake as-is — no transformations yet. dbt handles the "T"; a separate ingestion step handles the "L" into raw.
+
+**Why we use it:** Raw tables are the immutable source of truth. You never transform in-place. If something breaks downstream, you re-run from raw. This is the core principle behind ELT vs ETL.
+
+**Learn more:** [ELT vs ETL](https://www.getdbt.com/analytics-engineering/etl-workflow/) | [Snowflake COPY INTO](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table)
+
+**Steps to implement:**
+1. Reuse `generate_enrollment_data.py` from Month 1 to regenerate your parquet files
+2. Write a Python script (`scripts/load_to_snowflake.py`) using `snowflake-connector-python` to load parquet → `RAW.*` tables
+3. Verify all 7 raw tables exist in Snowflake with expected row counts
+4. These raw tables are your dbt **sources** — do not touch them from dbt models
+
+---
+
+## Phase 2: dbt Core Concepts (Week 1–2)
+
+### Step 2.1 — Sources
+
+**What it is:** A declaration in YAML that tells dbt "these tables were not built by dbt — they came from outside." Sources get freshness checks, documentation, and are referenced via `{{ source('schema', 'table') }}` instead of hardcoded table names.
+
+**Why we use it:** If someone renames a raw table or it stops loading, dbt can alert you via `dbt source freshness`. It also makes lineage accurate — dbt knows where data enters the pipeline.
+
+**Learn more:** [dbt Sources](https://docs.getdbt.com/docs/build/sources)
+
+**Steps to implement:**
+1. Create `models/staging/sources.yml`
+2. Declare all 7 raw tables as sources under the `RAW` schema
+3. Add `freshness` thresholds (warn after 1 day, error after 2 days) on `loaded_at` columns
+4. Run `dbt source freshness` and see what it reports
+5. Replace any hardcoded `RAW.members` references with `{{ source('raw', 'members') }}`
+
+---
+
+### Step 2.2 — Staging models
+
+**What it is:** One staging model per raw source table. Staging does light cleaning only: rename columns, cast types, basic filtering. No joins, no aggregations, no business logic.
+
+**Why we use it:** Staging is the contract between raw and everything downstream. If the source schema changes, you fix it in one place. All downstream models reference staging, not raw.
+
+**Learn more:** [dbt staging conventions](https://docs.getdbt.com/best-practices/how-we-structure/2-staging)
+
+**Steps to implement:**
+1. Create `models/staging/stg_members.sql` — port your Postgres staging logic into a SELECT (no stored proc, no TRUNCATE)
+2. Repeat for all 7 tables: `stg_groups`, `stg_plans`, `stg_enrollment`, `stg_billing`, `stg_providers`, `stg_pcp_assignment`
+3. Materialization: `view` (default for staging — they're cheap to recompute and rarely queried directly)
+4. Add a `schema.yml` in `models/staging/` with column descriptions for at least one model
+5. Run `dbt run --select staging` and verify the views exist in Snowflake
+
+---
+
+### Step 2.3 — Refs and the DAG
+
+**What it is:** `{{ ref('stg_members') }}` is how dbt models reference each other. dbt parses all refs at compile time to build a dependency graph (DAG) and runs models in the correct order.
+
+**Why we use it:** This replaces your manual stored proc call order from Month 1. You can no longer call things in the wrong order by accident — dbt won't allow it.
+
+**Learn more:** [ref() function](https://docs.getdbt.com/reference/dbt-jinja-functions/ref) | [Understanding the DAG](https://docs.getdbt.com/terms/dag)
+
+**Steps to implement:**
+1. Create `models/marts/core/dim_member.sql` referencing `{{ ref('stg_members') }}`
+2. Run `dbt run --select dim_member` — observe that dbt also runs `stg_members` first
+3. Run `dbt ls --select dim_member+` to see downstream dependents
+4. Open the dbt DAG in `dbt docs serve` — visually confirm the lineage
+
+---
+
+### Step 2.4 — Generic tests
+
+**What it is:** Four built-in tests you declare in YAML: `not_null`, `unique`, `accepted_values`, `relationships`. dbt generates the SQL and runs it against your models.
+
+**Why we use it:** This replaces your `dq.run_checks()` procedure for structural checks. It's faster to write and the failures are surfaced in `dbt test` output and CI.
+
+**Learn more:** [dbt generic tests](https://docs.getdbt.com/docs/build/data-tests)
+
+**Steps to implement:**
+1. In `models/staging/schema.yml`, add tests to `stg_members`: `not_null` on `member_id`, `unique` on `member_id`
+2. Add `accepted_values` on `coverage_type` in `stg_enrollment`
+3. Add `relationships` test: `stg_enrollment.member_id` references `stg_members.member_id`
+4. Run `dbt test --select staging` — expect some failures (the intentional DQ issues from Month 1 data)
+5. Understand the difference between `warn` and `error` severity — set the orphan relationship test to `warn`
+
+---
+
+### Step 2.5 — Custom singular tests
+
+**What it is:** A `.sql` file in `tests/` that returns rows when the test *fails*. Zero rows = pass. These handle business logic that generic tests can't express.
+
+**Why we use it:** Things like "termination date must be after effective date" or "billing amount must be positive" can't be expressed as `not_null` or `unique`. Singular tests are the escape hatch.
+
+**Learn more:** [Singular tests](https://docs.getdbt.com/docs/build/data-tests#singular-data-tests)
+
+**Steps to implement:**
+1. Write `tests/assert_enrollment_dates_valid.sql` — returns rows where `termination_date < effective_date`
+2. Write `tests/assert_no_negative_deductibles.sql` against `stg_plans`
+3. Run `dbt test` and see both tests in the output
+4. These map directly to the DQ checks you hand-wrote in Month 1 — note the difference in approach
+
+---
+
+### Step 2.6 — Intermediate models
+
+**What it is:** A layer between staging and marts for complex joins or business logic that would be repeated across multiple mart models. Not a dbt-enforced concept — just a convention.
+
+**Why we use it:** Keeps mart models readable. If both `mart_enrollment_summary` and `mart_billing_summary` need a member-plan join, that join lives once in `int_member_plan.sql`.
+
+**Learn more:** [dbt intermediate layer](https://docs.getdbt.com/best-practices/how-we-structure/3-intermediate)
+
+**Steps to implement:**
+1. Create `models/intermediate/int_enrollment_with_members.sql` — join `stg_enrollment` to `stg_members`, resolve coverage type labels
+2. Reference it from your fact model using `{{ ref('int_enrollment_with_members') }}`
+3. Materialization: `view` or `ephemeral` (no physical table — just inlined SQL at compile time)
+
+---
+
+### Step 2.7 — Incremental models
+
+**What it is:** A materialization that only processes new or changed rows instead of rebuilding the full table. dbt adds a `WHERE` filter on top of your model's SQL to limit what's scanned and inserted.
+
+**Why we use it:** `fact_enrollment` will have millions of rows eventually. Full refresh on every run wastes compute. Incremental models are how production fact tables stay fast and cheap.
+
+**Learn more:** [Incremental models](https://docs.getdbt.com/docs/build/incremental-models) | [Incremental strategies](https://docs.getdbt.com/docs/build/incremental-strategy)
+
+**Steps to implement:**
+1. Convert `fact_enrollment` to an incremental model with `unique_key = 'enrollment_id'`, `incremental_strategy = 'merge'`
+2. Add the `{% if is_incremental() %}` block to filter only rows where `updated_at > (SELECT MAX(updated_at) FROM {{ this }})`
+3. Run `dbt run --select fact_enrollment` — first run is full refresh
+4. Insert one new raw row, run again — verify only 1 row was processed
+5. Run `dbt run --select fact_enrollment --full-refresh` — rebuilds from scratch (your backfill mechanism)
+
+---
+
+### Step 2.8 — Snapshots (SCD Type 2)
+
+**What it is:** dbt's native SCD Type 2 implementation. You write a SELECT from the source table; dbt manages `dbt_valid_from`, `dbt_valid_to`, `dbt_scd_id` columns automatically.
+
+**Why we use it:** Compare this to your 4-step stored proc from Month 1. dbt snapshots do the same thing in ~10 lines. Understanding both approaches makes you dangerous in interviews.
+
+**Learn more:** [dbt Snapshots](https://docs.getdbt.com/docs/build/snapshots)
+
+**Steps to implement:**
+1. Create `snapshots/members_snapshot.sql` using `strategy='check'`, `unique_key='member_id'`, `check_cols=['address', 'state', 'group_id']`
+2. Run `dbt snapshot` — inspect the snapshot table in Snowflake
+3. Modify a member row in raw, run `dbt snapshot` again — verify a new version row was created
+4. Build `dim_member.sql` on top of the snapshot using `{{ ref('members_snapshot') }}`
+
+---
+
+### Step 2.9 — Seeds
+
+**What it is:** CSV files in `seeds/` that dbt loads as tables. Useful for small reference data that doesn't change often: state codes, coverage type labels, fiscal calendars.
+
+**Why we use it:** Instead of hardcoding lookup values in SQL, seeds make them a first-class artifact — versioned, documented, and testable.
+
+**Learn more:** [dbt Seeds](https://docs.getdbt.com/docs/build/seeds)
+
+**Steps to implement:**
+1. Create `seeds/state_codes.csv` with columns `state_code`, `state_name`, `region`
+2. Run `dbt seed` — verify the table appears in Snowflake
+3. Join it into `stg_members` using `{{ ref('state_codes') }}`
+4. Add a `not_null` and `unique` test on `state_code` in `seeds/schema.yml`
+
+---
+
+### Step 2.10 — Documentation
+
+**What it is:** Column and model descriptions written in YAML and Markdown, rendered as a browsable data catalog via `dbt docs serve`.
+
+**Why we use it:** In production, nobody knows what `mbr_elig_cd` means. Documentation is how the team doesn't re-derive tribal knowledge every quarter.
+
+**Learn more:** [dbt docs](https://docs.getdbt.com/docs/collaborate/documentation)
+
+**Steps to implement:**
+1. Add `description:` fields to every model and at least 5 columns per model in `schema.yml`
+2. Create a `docs/` folder with a `overview.md` — write a 1-paragraph description of the pipeline
+3. Reference it in `dbt_project.yml` as the project description
+4. Run `dbt docs generate && dbt docs serve` — browse the full lineage and column docs
+
+---
+
+## Phase 3: Mart Models (Week 2)
+
+### Step 3.1 — Dimension and fact marts
+
+Rebuild `dim_member`, `dim_plan`, `dim_group`, `dim_provider`, `fact_enrollment`, `fact_billing` as dbt models referencing intermediate and snapshot layers.
+
+**Materializations to use:**
+- Dimensions: `table` (fully rebuilt each run — they're not large)
+- Facts: `incremental` (merge on natural key)
+
+---
+
+### Step 3.2 — Reporting mart models
+
+Rebuild `mart_enrollment_summary` and `mart_billing_summary` as dbt models.
+
+**Materializations to use:**
+- Marts: `table` or `view` depending on query frequency
+- Add generic tests on the mart models: `not_null` on grain columns, row count checks
+
+---
+
+## Phase 4: Airflow (Week 3)
+
+### Step 4.1 — Airflow setup
+
+**What it is:** A workflow orchestrator. You define pipelines as Python DAGs (Directed Acyclic Graphs). Airflow schedules, retries, and monitors them.
+
+**Why we use it:** dbt doesn't schedule itself. Airflow handles "run this at 6am, retry 3 times on failure, alert if SLA missed."
+
+**Learn more:** [Airflow quick start](https://airflow.apache.org/docs/apache-airflow/stable/start.html) | [Airflow concepts](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/index.html)
+
+**Steps to implement:**
+1. Add Airflow to `docker-compose.yml` (use the official Airflow Docker Compose template)
+2. Run `docker compose up airflow-init && docker compose up`
+3. Access the UI at `localhost:8080`
+4. Understand: DAG, Task, Operator, TaskInstance, DagRun
+
+---
+
+### Step 4.2 — Build the pipeline DAG
+
+**What it is:** One DAG that runs the full ELT: ingest → validate → dbt run → dbt test → alert on failure.
+
+**Steps to implement:**
+1. Create `dags/healthcare_pipeline.py`
+2. Tasks in order:
+   - `ingest_raw` — PythonOperator running your load script
+   - `validate_raw` — PythonOperator checking row counts
+   - `dbt_staging` — BashOperator running `dbt run --select staging`
+   - `dbt_core` — BashOperator running `dbt run --select intermediate dims facts`
+   - `dbt_test` — BashOperator running `dbt test`
+   - `dbt_marts` — BashOperator running `dbt run --select marts`
+3. Wire dependencies with `>>` operator
+4. Set schedule: `0 6 * * *` (6am daily)
+
+---
+
+### Step 4.3 — Retries, SLAs, and failure handling
+
+**What it is:** Production DAGs don't just run — they handle failure gracefully.
+
+**Steps to implement:**
+1. Add `retries=3`, `retry_delay=timedelta(minutes=5)` to your tasks
+2. Add `sla=timedelta(hours=2)` to the DAG — alerts if the run takes more than 2 hours
+3. Add `on_failure_callback` that logs the failure task name and timestamp to a Snowflake audit table
+4. Simulate a failure: break your ingest script, trigger the DAG, watch it retry then fail
+
+---
+
+### Step 4.4 — Backfills and idempotency
+
+**What it is:** Idempotency means running the same pipeline twice produces the same result. Backfilling means re-running for historical dates after a bug fix or outage.
+
+**Why it matters:** This is a top interview topic. "What happens if your pipeline runs twice?" should never be "we get duplicate rows."
+
+**Learn more:** [Airflow backfill](https://airflow.apache.org/docs/apache-airflow/stable/dag-run.html#backfill) | [Idempotency in data pipelines](https://www.startdataengineering.com/post/why-idempotency-matters/)
+
+**Steps to implement:**
+1. Ensure your dbt incremental model uses `merge` not `insert` — run twice, count rows, verify no duplicates
+2. Trigger a backfill for the last 7 days: `airflow dags backfill -s 2026-06-24 -e 2026-07-01 healthcare_pipeline`
+3. Observe: Airflow creates one DagRun per day, runs them in parallel (or series per config)
+4. Verify Snowflake row counts are unchanged after the backfill
+
+---
+
+## Phase 5: Failure Scenarios (Week 3–4)
+
+Build and test each of these explicitly:
+
+| Scenario | How to simulate | Expected behavior |
+|---|---|---|
+| Missing raw file | Delete parquet before ingest task | DAG fails on `ingest_raw`, retries 3x, sends alert |
+| Duplicate records | Double-insert raw rows | dbt `unique` test fails, DAG stops before marts |
+| Invalid status code | Insert `coverage_type = 'INVALID'` | `accepted_values` test fails with clear message |
+| Late-arriving record | Insert a row with `effective_date` 30 days ago | Incremental model picks it up on next run |
+| Backfill after bug fix | Fix a transform bug, re-run historical dates | Correct results replace incorrect ones idempotently |
+
+---
+
+## Phase 6: Production Polish (Week 4)
+
+- **dbt macros:** Write a reusable macro for your dedup logic — `{{ deduplicate('member_id', 'updated_at') }}`
+- **dbt packages:** Add `dbt-utils` from dbt Hub, use `dbt_utils.generate_surrogate_key()` for surrogate keys
+- **Audit table:** Log every dbt run (model name, row count, duration, status) to `MARTS.DBT_RUN_LOG`
+- **Alerting:** Add a final DAG task that queries the audit table and sends a summary (print to log for now)
+- **dbt Cloud (optional):** Connect your project to dbt Cloud free tier for the IDE and scheduled job UI
+
+---
+
+## Deliverables Checklist
+
+- [ ] Snowflake + dbt connected and `dbt debug` green
+- [ ] 7 staging models with sources.yml
+- [ ] Generic tests on all staging models
+- [ ] At least 3 custom singular tests
+- [ ] Snapshots for at least 2 dimension tables
+- [ ] 1 seed table used in a model
+- [ ] Incremental model for `fact_enrollment`
+- [ ] Full mart layer rebuilt in dbt
+- [ ] `dbt docs serve` showing complete lineage
+- [ ] Airflow DAG running the full pipeline
+- [ ] Retry + SLA config on the DAG
+- [ ] At least 2 failure scenarios tested
+- [ ] Backfill demonstrated and verified idempotent
+- [ ] README explaining architecture decisions
+
+---
+
+## Reference: Month 1 → Month 2 Concept Map
+
+| Month 1 (Postgres) | Month 2 (dbt + Snowflake) |
+|---|---|
+| Stored procedure | dbt model (`.sql` file) |
+| Manual call order | `ref()` + DAG |
+| TRUNCATE + INSERT | `table` materialization |
+| ON CONFLICT upsert | `incremental` + merge |
+| 4-step SCD2 proc | `dbt snapshot` |
+| `dq.run_checks()` | `dbt test` |
+| pgAdmin | Snowflake UI + dbt docs |
+| Postgres Docker | Snowflake (cloud) |
+| cron job | Airflow DAG |

@@ -44,5 +44,9 @@ Thumbs.db
 .env
 .env.local
 
+# dbt
+venv/
+.dlt/secrets.toml
+
 # Docker
 .dockerignore
