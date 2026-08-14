@@ -1,0 +1,366 @@
+models:
+  - name: stg_members
+    description: "Staging table for members data"
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "date_of_birth <= CURRENT_DATE"
+          config:
+            severity: warn
+    columns:
+      - name: member_id
+        description: "Member ID of the member. Business key for the members table."
+        data_tests:
+          - not_null
+          - unique
+      - name: subscriber_id
+        description: "Subscriber ID of the member."
+        data_tests:
+          - not_null
+      - name: date_of_birth
+        description: "Member's date of birth."
+        data_tests:
+          - not_null
+      - name: email
+        description: "Member's email address."
+      - name: gender
+        description: "Gender of the member."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['Male', 'Female', 'Unknown']
+      - name: state
+        description: "Member's state of residence, 2-letter code or Unknown."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('valid_state_codes') + ['Unknown'] }}"
+
+  - name: stg_plans
+    description: "Staging table for plans data"
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "family_oop_max >= family_deductible"
+          config:
+            where: "is_valid = true"
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "termination_date >= effective_date"
+          config:
+            where: "is_valid = true AND termination_date IS NOT NULL"
+            severity: warn
+    columns:
+      - name: plan_id
+        description: "Plan ID. Business key for the plans table."
+        data_tests:
+          - not_null
+          - unique
+      - name: plan_name
+        description: "Name of the plan."
+        data_tests:
+          - not_null
+      - name: plan_type
+        description: "Type of plan."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['HMO','PPO','EPO','HDHP','POS','Medicare Advantage','Medicaid Managed Care']
+      - name: effective_date
+        description: "Date the plan becomes effective."
+        data_tests:
+          - not_null
+      - name: metal_tier
+        description: "ACA metal tier of the plan."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['Bronze','Silver','Gold','Platinum','Catastrophic','N/A']
+      - name: individual_deductible
+        description: "Individual deductible amount."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+      - name: family_deductible
+        description: "Family deductible amount."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+      - name: individual_oop_max
+        description: "Individual out-of-pocket maximum."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+      - name: family_oop_max
+        description: "Family out-of-pocket maximum."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+      - name: pcp_copay
+        description: "Primary care copay amount."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+      - name: specialist_copay
+        description: "Specialist copay amount."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                where: "is_valid = true"
+                severity: warn
+
+  - name: stg_groups
+    description: "Staging table for employer groups data"
+    columns:
+      - name: group_id
+        description: "Group ID. Business key for the groups table."
+        data_tests:
+          - not_null
+          - unique
+      - name: group_name
+        description: "Name of the employer group."
+        data_tests:
+          - not_null
+      - name: group_type
+        description: "Type of employer group."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Large Employer','Small Employer','Individual','Government','Non-Profit']
+      - name: sic_code
+        description: "Standard Industrial Classification code for the group."
+        data_tests:
+          - not_null
+      - name: state
+        description: "Group's state, 2-letter code."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('valid_state_codes') }}"
+
+  - name: stg_enrollment
+    description: "Staging table for enrollment transactions"
+    columns:
+      - name: enrollment_id
+        description: "Enrollment ID. Business key for the enrollment table."
+        data_tests:
+          - not_null
+          - unique
+      - name: member_id
+        description: "Member associated with this enrollment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_members')
+                field: member_id
+                config:
+                  severity: warn
+      - name: plan_id
+        description: "Plan associated with this enrollment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_plans')
+                field: plan_id
+                config:
+                  severity: warn
+      - name: group_id
+        description: "Group associated with this enrollment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_groups')
+                field: group_id
+                config:
+                  severity: warn
+      - name: coverage_type
+        description: "Coverage type for this enrollment."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Commercial','Medicare Advantage','Medicaid','COBRA']
+      - name: effective_date
+        description: "Date the enrollment becomes effective."
+        data_tests:
+          - not_null
+
+  - name: stg_providers
+    description: "Staging table for PCP reference data"
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "LENGTH(npi) = 10"
+          config:
+            where: "npi IS NOT NULL"
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "REGEXP_LIKE(npi, '^[0-9]+$')"
+          config:
+            where: "npi IS NOT NULL"
+            severity: warn
+    columns:
+      - name: pcp_id
+        description: "PCP ID. Business key for the providers table."
+        data_tests:
+          - not_null
+          - unique
+      - name: npi
+        description: "National Provider Identifier."
+        data_tests:
+          - not_null
+      - name: first_name
+        description: "Provider's first name."
+        data_tests:
+          - not_null
+      - name: last_name
+        description: "Provider's last name."
+        data_tests:
+          - not_null
+      - name: panel_capacity
+        description: "Maximum patient panel size for this provider."
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+              config:
+                severity: warn
+
+  - name: stg_billing
+    description: "Staging table for premium billing data"
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "employer_contribution + employee_contribution = premium_amount"
+          config:
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "payment_status != 'Paid' OR payment_date IS NOT NULL"
+          config:
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "billing_period_end IS NULL OR billing_period_end >= billing_period_start"
+          config:
+            severity: warn
+    columns:
+      - name: billing_id
+        description: "Billing ID. Business key for the billing table."
+        data_tests:
+          - not_null
+          - unique
+      - name: enrollment_id
+        description: "Enrollment associated with this billing record."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_enrollment')
+                field: enrollment_id
+                config:
+                  severity: warn
+      - name: member_id
+        description: "Member associated with this billing record."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_members')
+                field: member_id
+                config:
+                  severity: warn
+      - name: billing_period_start
+        description: "Start date of the billing period."
+        data_tests:
+          - not_null
+      - name: premium_amount
+        description: "Total premium amount for the billing period."
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+              config:
+                severity: warn
+      - name: payment_status
+        description: "Status of the premium payment."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['Paid','Unpaid','Pending','Waived']
+
+  - name: stg_pcp_assignment
+    description: "Staging table for PCP assignment data"
+    columns:
+      - name: assignment_id
+        description: "Assignment ID. Business key for the PCP assignment table."
+        data_tests:
+          - not_null
+          - unique
+      - name: member_id
+        description: "Member associated with this PCP assignment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_members')
+                field: member_id
+                config:
+                  severity: warn
+      - name: enrollment_id
+        description: "Enrollment associated with this PCP assignment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_enrollment')
+                field: enrollment_id
+                config:
+                  severity: warn
+      - name: pcp_id
+        description: "PCP associated with this assignment."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_providers')
+                field: pcp_id
+                config:
+                  severity: warn
+      - name: effective_date
+        description: "Date the PCP assignment becomes effective."
+        data_tests:
+          - not_null

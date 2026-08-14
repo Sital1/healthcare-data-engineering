@@ -2,11 +2,13 @@
 
 **Domain:** Healthcare enrollment (same data as Month 1 Postgres pipeline)  
 **Goal:** Rebuild as a production-grade ELT pipeline using dbt + Snowflake, then orchestrate with Airflow  
-**Approach:** For each step — what it is, why we use it, where to learn more, then how to implement it
+**Approach:** For each step — what it is, why we use it, where to learn more, then how to implement it  
+**dbt version:** dbt-core 1.12.0, dbt-snowflake 1.12.0 — use `data_tests:` (not the deprecated `tests:` key) and docs/syntax for this version
 
 ---
 
 ## Ground Rules
+\
 
 - You will not be handed finished code. Each step tells you *what* and *why*, then you build it.
 - Every concept maps to something you already built in Postgres — that comparison is the learning.

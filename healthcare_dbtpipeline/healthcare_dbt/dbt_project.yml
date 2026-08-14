@@ -22,6 +22,14 @@ clean-targets:         # directories to be removed by `dbt clean`
   - "target"
   - "dbt_packages"
 
+vars:
+  valid_state_codes: ['AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
+                       'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
+                       'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
+                       'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
+                       'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
+                       'DC','PR','GU','VI','AS','MP']
+
 
 # Configuring models
 # Full documentation: https://docs.getdbt.com/docs/configuring-models

@@ -46,7 +46,7 @@ Thumbs.db
 
 # dbt
 venv/
-.dlt/secrets.toml
+**/.dlt/secrets.toml
 
 # Docker
 .dockerignore
