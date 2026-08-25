@@ -169,36 +169,52 @@
 
 ---
 
-### Step 2.7 — Incremental models
+### Step 2.7 — Incremental models, driven by a control table (not `MAX(updated_at)`)
 
-**What it is:** A materialization that only processes new or changed rows instead of rebuilding the full table. dbt adds a `WHERE` filter on top of your model's SQL to limit what's scanned and inserted.
+**What it is:** A materialization that only processes new or changed rows instead of rebuilding the full table. **Built differently than originally planned here** — instead of dbt's usual self-referential `WHERE col > (SELECT MAX(col) FROM {{ this }})` pattern, every incremental model in this project reads its watermark from a dedicated control table (`etl_control`: `model_name`, `last_load_id`, `last_run_at`, `rows_processed`), and only the *staging* layer actually filters raw by it — the mart-layer incremental models (`dim_member`, `dim_group`, `dim_plan`, `dim_provider`, and all three facts) consume an already-scoped staging view with no filter of their own.
 
-**Why we use it:** `fact_enrollment` will have millions of rows eventually. Full refresh on every run wastes compute. Incremental models are how production fact tables stay fast and cheap.
+**Why this way:** `MAX(col) FROM {{ this }}` forces a full scan/aggregation over an ever-growing target table just to find where you left off. A control table is a single small row lookup instead, doesn't get more expensive as the table grows, only advances on a *successful* run (a mid-run failure leaves the batch pending, next run retries it — free idempotency), and gives every model a place to log `rows_processed` for free (this doubles as the Phase 6 "audit table," not a separate thing). The watermark itself is `last_load_id` — the raw `_dlt_load_id` string, not a cast timestamp — because Snowflake keeps pruning metadata on the raw column but not on a function applied to it (`dlt_load_timestamp()`); filtering on the derived expression would defeat partition pruning as raw grows.
 
-**Learn more:** [Incremental models](https://docs.getdbt.com/docs/build/incremental-models) | [Incremental strategies](https://docs.getdbt.com/docs/build/incremental-strategy)
+**Learn more:** [Incremental models](https://docs.getdbt.com/docs/build/incremental-models) | [Incremental strategies](https://docs.getdbt.com/docs/build/incremental-strategy) | [dbt `run_query`/`run-operation`](https://docs.getdbt.com/reference/dbt-jinja-functions/run_query)
 
-**Steps to implement:**
-1. Convert `fact_enrollment` to an incremental model with `unique_key = 'enrollment_id'`, `incremental_strategy = 'merge'`
-2. Add the `{% if is_incremental() %}` block to filter only rows where `updated_at > (SELECT MAX(updated_at) FROM {{ this }})`
-3. Run `dbt run --select fact_enrollment` — first run is full refresh
-4. Insert one new raw row, run again — verify only 1 row was processed
-5. Run `dbt run --select fact_enrollment --full-refresh` — rebuilds from scratch (your backfill mechanism)
+**Steps to implement (as actually built):**
+1. `macros/init_etl_control.sql` — a `run-operation` macro creating `etl_control` and seeding one row per model that owns a bookmark (dims + facts, not staging views)
+2. Each staging view (`stg_members`, `stg_groups`, etc.) filters raw to `_dlt_load_id > (its consuming model's last_load_id)`, no watermark of its own
+3. Each dim/fact self-registers its own `etl_control` row via a `post_hook` (`MERGE ... WHEN NOT MATCHED THEN INSERT`) and advances `last_load_id` via a second `post_hook` after a successful run
+4. Facts specifically (`fact_enrollment`, `fact_pcp_assignment`, `fact_billing`) are the *simple* case: `materialized='incremental'`, `unique_key = <natural key>`, `incremental_strategy = 'merge'`, **no `pre_hook`s at all** — a fact row is one transaction, not a slowly-changing entity, so dbt's native merge (update on key match, insert if new) is already correct
+5. `dbt run --full-refresh` once to bootstrap everything; ordinary runs after that are just `dbt run`
 
 ---
 
-### Step 2.8 — Snapshots (SCD Type 2)
+### Step 2.8 — dim_member: hand-rolled SCD2 + bitemporal (no dbt snapshot)
 
-**What it is:** dbt's native SCD Type 2 implementation. You write a SELECT from the source table; dbt manages `dbt_valid_from`, `dbt_valid_to`, `dbt_scd_id` columns automatically.
+**What it is:** SCD Type 2, built directly into `dim_member` as an incremental dbt model rather than via `dbt snapshot`. `dim_member` does its own change-detection (compare incoming staged member against its current stored version), its own expire/insert dance (`pre_hook` UPDATE to close the old version, main insert for the new one), and generates its own versioned surrogate key — the full Month 1 stored-proc pattern, translated into dbt's incremental materialization instead of a Postgres procedure. It also carries two independent time pairs instead of one — **valid time** (`valid_from`/`valid_to`, from `raw_updated_at` — when a change was actually true in the real world) and **transaction time** (`system_valid_from`/`system_valid_to`, from `loaded_at` — when this pipeline actually captured it).
 
-**Why we use it:** Compare this to your 4-step stored proc from Month 1. dbt snapshots do the same thing in ~10 lines. Understanding both approaches makes you dangerous in interviews.
+**Why this way, not `dbt snapshot`:** decided against snapshot (2026-08-23) so the pipeline reasons about raw as genuinely append-only from the start, and so `dim_member`'s comparison logic is fully visible/custom SQL rather than opaque snapshot internals — meaning if the cleaning logic ever drifts and injects a bad version, it's directly debuggable and `--full-refresh`-able. Compare both approaches side by side — knowing when dbt snapshot is and isn't the right tool is itself the interview-relevant knowledge, not just knowing the feature exists.
 
-**Learn more:** [dbt Snapshots](https://docs.getdbt.com/docs/build/snapshots)
+**Why bitemporal, specifically:** a single-timeline SCD2 silently gives the wrong answer for late-arriving records — if a member's address changed in reality on day 1 but wasn't loaded until day 15, `valid_from = load date` makes every query for day 1–15 read the old, already-outdated address. Splitting valid time from transaction time fixes that, and separately supports "what did we believe if we'd run this report on day X" audit queries. The `--late-arriving` flag already built into `load_to_snowflake.py` is the tool to simulate a genuine divergence between the two for testing.
+
+**Learn more:** [dbt incremental models](https://docs.getdbt.com/docs/build/incremental-models) | [dbt pre-hooks and post-hooks](https://docs.getdbt.com/reference/resource-configs/pre-hook-post-hook) | [Bitemporal History — Martin Fowler](https://martinfowler.com/articles/bitemporal-history.html)
+
+**Design settled going in (see project memory for full reasoning):**
+- First-load `valid_from` uses the sentinel `'1900-01-01'`, not `CURRENT_DATE` — CURRENT_DATE would NULL out every fact→dim join against the historical 2022/2023 enrollment data this project generated.
+- Versioned surrogate key: `{{ dbt_utils.generate_surrogate_key(['member_id', 'raw_updated_at']) }}` — deterministic, no sequence needed, since the value differs by construction across versions.
+- SCD2-tracked columns (versioned): ssn, first_name, last_name, middle_name, address_line1/2, city, state, zip_code, phone, email. SCD1 (overwrite in place): date_of_birth, gender, race_ethnicity, preferred_language, relationship_code/description, medicare_beneficiary_id, medicaid_id. `group_id` and `age` excluded entirely — `group_id` belongs to enrollment, not member; `age` is a `CURRENT_DATE`-derived value that would manufacture a phantom version every year on its own, with no real change behind it.
+
+**As actually built (differs from the original sketch above):** change detection uses one MD5 hash per SCD-tier (`attr_hash` over the SCD2 columns, `scd1_hash` over the SCD1 columns, via `MD5(TO_JSON(ARRAY_CONSTRUCT(...)))` — `TO_JSON` specifically because a plain string concat would collide `NULL` with `''`) instead of a long `IS DISTINCT FROM` chain — cheaper to compare, and the column list only has to be typed once. No watermark filter inside `dim_member` itself either — `stg_members` is already scoped to unprocessed loads (see Step 2.7), so `dim_member` just reads all of it.
 
 **Steps to implement:**
-1. Create `snapshots/members_snapshot.sql` using `strategy='check'`, `unique_key='member_id'`, `check_cols=['address', 'state', 'group_id']`
-2. Run `dbt snapshot` — inspect the snapshot table in Snowflake
-3. Modify a member row in raw, run `dbt snapshot` again — verify a new version row was created
-4. Build `dim_member.sql` on top of the snapshot using `{{ ref('members_snapshot') }}`
+1. Write `dim_member.sql` as `materialized='incremental'`, `unique_key='member_key'`, `incremental_strategy='merge'`, sourced from `{{ ref('stg_members') }}` — no filter needed, the view is already scoped
+2. Add two `pre_hook`s: (a) closes `system_valid_to`/`valid_to` on any row whose `attr_hash` no longer matches (the SCD2 close), with a late-arrival guard (`raw_updated_at > dm.valid_from` — reject a correction older than the current version, or it inverts the interval); (b) overwrites the SCD1 columns in place on whatever row is still open, no new version
+3. Main `SELECT`'s only condition: `WHERE dm.member_id IS NULL` against `current_dim` (open rows) — a member with no open row is either genuinely new, or was just closed by pre_hook (a) this same run, so both land here correctly
+4. First run: bulk-insert everyone with `valid_from = '1900-01-01'`, both `_to` columns NULL
+5. Modify a member's address in raw, reload, rerun `dim_member` — verify old row closed (both `_to` columns set) and new row inserted with a new `member_key`
+6. Run `python scripts/load_to_snowflake.py --late-arriving` — verify `system_valid_from` (late load date) diverges from `valid_from` (true, earlier change date) on the new version
+7. Add an `error`-severity test on `fact_enrollment` asserting `member_key IS NOT NULL` (ports forward Month 1's `RAISE NOTICE 'unresolved member_key'` check as an enforced test) — **done**
+8. Add an "Unknown member" placeholder row (`member_key = -1`) in `dim_member` for facts that reference a member absent from the dimension entirely — **not yet built**, the test exists but nothing resolves to a placeholder yet, an unresolved join just surfaces `NULL` and fails the test
+9. Point `fact_enrollment`'s point-in-time join at `valid_from`/`valid_to` (business time); document `system_valid_from`/`system_valid_to` in `schema.yml` as reserved for audit/report-reproduction queries only — join done, `schema.yml` documentation of the two timelines not yet added
+
+**Siblings built the same session, simpler variant:** `dim_group`, `dim_plan`, `dim_provider` follow the identical hand-rolled pre_hook/post_hook mechanism, but are **not bitemporal** — none of GROUPS/PLANS/PCP_REFERENCE has an `updated_at` signal, so there's only one time pair (`scd_valid_from`/`scd_valid_to`), plus a `valid_from_source` column (`'effective_date'` | `'load_time'` | `'sentinel'`) recording whether that row's start date is a real business signal or a fallback. `dim_group`/`dim_plan` seed `scd_valid_from` from `LEAST(effective_date, loaded_at)` on a row's first version (clamped so a future-dated `effective_date` can't invert the interval); `dim_provider` has no `effective_date` at all, so it uses the plain sentinel like `dim_member` does.
 
 ---
 
@@ -236,13 +252,18 @@
 
 ## Phase 3: Mart Models (Week 2)
 
-### Step 3.1 — Dimension and fact marts
+### Step 3.1 — Dimension and fact marts — DONE (2026-08-25)
 
-Rebuild `dim_member`, `dim_plan`, `dim_group`, `dim_provider`, `fact_enrollment`, `fact_billing` as dbt models referencing intermediate and snapshot layers.
+Built `dim_member`, `dim_group`, `dim_plan`, `dim_provider`, `fact_enrollment`, `fact_pcp_assignment`, `fact_billing` — no intermediate layer, no snapshot layer, both dropped from the design (see Step 2.6 and Step 2.8). `fact_pcp_assignment` wasn't in the original Month 1 pipeline at all — added fresh here once `pcp_assignment` was confirmed to be a fact (member+provider+time span, structurally identical to enrollment), not a dimension.
 
-**Materializations to use:**
-- Dimensions: `table` (fully rebuilt each run — they're not large)
-- Facts: `incremental` (merge on natural key)
+**Materializations actually used:**
+- Dimensions: `incremental`, not `table` — full rebuild would throw away version history every run, which defeats the point of SCD2
+- Facts: `incremental`, merge on natural key, no `pre_hook`s (see Step 2.7)
+
+**Design choices that came up building these, worth knowing for the next dimensional model you build:**
+- Fact-to-fact joins avoided by design — `fact_pcp_assignment.enrollment_id` and `fact_billing.enrollment_id` are both kept as plain "degenerate dimension" attributes, not resolved via a join to `fact_enrollment` (Month 1's `facts.billing` does join to `facts.enrollment` for `enrollment_key`; deliberately not replicated)
+- Derived/calculated columns are only safe to store on a fact/dim if they can't go stale without the row itself changing — `is_active`/`enrollment_duration_days` (calendar-dependent) and `has_enrollment_gap`/`days_gap` (dependent on a *different* row via `LAG()`) were all dropped from Month 1's design for this reason; `billing_period_days`/`is_paid`/`days_to_payment` were kept on `fact_billing` because they're pure functions of that row's own stored values
+- Orphan foreign keys (`MBR_ORPHAN_*` member IDs, `PCP_INVALID_*` provider IDs — both intentionally seeded by the generator) are deliberately let through staging rather than filtered — a fact table should never silently lose rows over a failed dimension lookup (breaks reconciliation between fact row count and source transaction count); the point-in-time `LEFT JOIN` failing to resolve, caught by an `error`-severity test, is the correct place to surface it
 
 ---
 
@@ -346,20 +367,20 @@ Build and test each of these explicitly:
 
 ## Deliverables Checklist
 
-- [ ] Snowflake + dbt connected and `dbt debug` green
-- [ ] 7 staging models with sources.yml
-- [ ] Generic tests on all staging models
-- [ ] At least 3 custom singular tests
-- [ ] Snapshots for at least 2 dimension tables
-- [ ] 1 seed table used in a model
-- [ ] Incremental model for `fact_enrollment`
-- [ ] Full mart layer rebuilt in dbt
-- [ ] `dbt docs serve` showing complete lineage
-- [ ] Airflow DAG running the full pipeline
-- [ ] Retry + SLA config on the DAG
-- [ ] At least 2 failure scenarios tested
-- [ ] Backfill demonstrated and verified idempotent
-- [ ] README explaining architecture decisions
+- [x] Snowflake + dbt connected and `dbt debug` green
+- [x] 7 staging models with sources.yml
+- [x] Generic tests on all staging models
+- [~] At least 3 custom singular tests — pivoted to generic `dbt_utils` tests instead (`accepted_range`, `expression_is_true`); genuinely zero singular `.sql` tests remain. Decide: write a few anyway for the deliverable, or treat this as superseded and drop the requirement.
+- [~] ~~Snapshots for at least 2 dimension tables~~ — dropped `dbt snapshot` entirely in favor of hand-rolled SCD2 (see Step 2.8) for a genuinely append-only raw layer and fully custom/debuggable comparison logic. All 4 dimensions (`dim_member`, `dim_group`, `dim_plan`, `dim_provider`) do this, more than the original "2 dimension tables" ask — arguably exceeds the spirit of the deliverable even though it doesn't literally use `dbt snapshot`.
+- [ ] 1 seed table used in a model — `state_codes` earmarked (Step 2.9), not started; currently a `dbt_project.yml` var as a stopgap
+- [x] Incremental model for `fact_enrollment` — done, plus `fact_pcp_assignment`/`fact_billing` (not in the original ask) using the same pattern
+- [x] Full mart layer rebuilt in dbt — 4 dims + 3 facts, all compiling clean; ran against Snowflake for the first time 2026-08-25, still working through real data issues (`NaT` string artifacts, numeric type mismatches) as they surface
+- [ ] `dbt docs serve` showing complete lineage — not started
+- [ ] Airflow DAG running the full pipeline — not started
+- [ ] Retry + SLA config on the DAG — not started
+- [ ] At least 2 failure scenarios tested — not started; late-arriving-record scenario has a known design gap already identified (see Phase 5 below)
+- [ ] Backfill demonstrated and verified idempotent — not started, though the control-table watermark mechanism (Step 2.7) is specifically what makes this possible: rewind `etl_control.last_load_id` to an earlier point, rerun
+- [ ] README explaining architecture decisions — not started (this file + project memory are the record so far, not yet distilled into a README)
 
 ---
 
@@ -371,7 +392,7 @@ Build and test each of these explicitly:
 | Manual call order | `ref()` + DAG |
 | TRUNCATE + INSERT | `table` materialization |
 | ON CONFLICT upsert | `incremental` + merge |
-| 4-step SCD2 proc | `dbt snapshot` |
+| 4-step SCD2 proc | hand-rolled incremental dbt model (`pre_hook` expire + merge insert) — not `dbt snapshot`, see Step 2.8 |
 | `dq.run_checks()` | `dbt test` |
 | pgAdmin | Snowflake UI + dbt docs |
 | Postgres Docker | Snowflake (cloud) |

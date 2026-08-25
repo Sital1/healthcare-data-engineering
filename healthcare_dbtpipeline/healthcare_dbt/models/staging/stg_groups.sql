@@ -1,59 +1,184 @@
-SELECT
-    group_id,
-    TRIM(group_name)                                                    AS group_name,
-    TRIM(group_type)                                                    AS group_type,
-    TRIM(sic_code)                                                      AS sic_code,
-    UPPER(TRIM(state))                                                  AS state,
-    DATE(effective_date)                                                AS effective_date,
-    DATE(termination_date)                                              AS termination_date,
-    total_employees,
-    TRIM(broker_id)                                                     AS broker_id,
-    created_at                                                          AS raw_created_at,
-    {{ dlt_load_timestamp() }}                                                 AS loaded_at,
+{#-
+    stg_groups — cleansing + dedupe view over healthcare_raw.GROUPS
 
-    NULLIF(TRIM(CONCAT(
-        CASE WHEN group_name IS NULL                                    THEN 'missing_group_name, '  ELSE '' END,
-        CASE WHEN group_type IS NULL                                    THEN 'missing_group_type, '  ELSE '' END,
-        CASE WHEN sic_code IS NULL                                      THEN 'missing_sic_code, '    ELSE '' END,
-        CASE WHEN state IS NULL                                         THEN 'missing_state, '       ELSE '' END,
-        CASE WHEN state IS NOT NULL AND UPPER(TRIM(state)) NOT IN (
-            'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
-            'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-            'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-            'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-            'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
-            'DC','PR','GU','VI','AS','MP'
-        )                                                               THEN 'invalid_state, '       ELSE '' END
-    ), ', '), '')                                                       AS dq_issues,
+    Same mechanism as stg_members: a VIEW filtered to loads dim_group has NOT
+    yet consumed. No post-hook here -- dim_group owns the bookmark
+    (etl_control.last_load_id for 'dim_group') and advances it only after its
+    rows are safely written.
 
-    CASE
-        WHEN group_name IS NULL                                         THEN FALSE
-        WHEN group_type IS NULL                                         THEN FALSE
-        WHEN sic_code IS NULL                                           THEN FALSE
-        WHEN state IS NULL                                              THEN FALSE
-        WHEN UPPER(TRIM(state)) NOT IN (
-            'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
-            'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-            'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-            'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-            'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
-            'DC','PR','GU','VI','AS','MP'
-        )                                                               THEN FALSE
-        ELSE TRUE
-    END                                                                 AS is_valid
+    Selecting from this view means "unprocessed group changes", not
+    "all groups". Anything needing current state for every group should read
+    dim_group (scd_valid_to IS NULL), not this.
 
-FROM (
+    GROUPS has no updated_at, so there is no source change-timestamp. The only
+    time signal is _dlt_load_id (load time). dim_group is therefore single-
+    time-pair SCD2, not bitemporal: scd_valid_from = effective_date on the
+    first version, load time on every version after.
+-#}
+
+{{ config(materialized='view') }}
+
+{%- set us_states = [
+    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
+    'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
+    'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
+    'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
+    'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
+    'DC','PR','GU','VI','AS','MP'
+] -%}
+
+{%- set state_list = "'" ~ us_states | join("','") ~ "'" -%}
+
+{#- Consumer's bookmark. COALESCE so a missing control row fails OPEN
+    (reprocess everything) rather than silently returning zero rows. -#}
+{%- set watermark -%}
+COALESCE(
+    (SELECT last_load_id FROM {{ target.schema }}.etl_control WHERE model_name = 'dim_group'),
+    '0'
+)
+{%- endset -%}
+
+
+WITH unprocessed AS (
+
     SELECT
         *,
-        ROW_NUMBER() OVER (
-            PARTITION BY group_id
-            ORDER BY
-                {{ dlt_load_timestamp() }} DESC,
-                created_at DESC,
-                CASE WHEN group_name = 'DUPLICATE GROUP - DQ' THEN 1 ELSE 0 END ASC,
-                LENGTH(group_name) ASC
-        ) AS row_num
+        -- Visibility into same-load identity collisions, computed BEFORE
+        -- dedup collapses them. A group_id appearing twice in one load means
+        -- the source key isn't unique for that load -- surface it, don't
+        -- silently resolve it.
+        COUNT(*) OVER (PARTITION BY group_id, _dlt_load_id) AS dup_count_in_load
     FROM {{ source('healthcare_raw', 'GROUPS') }}
     WHERE group_id IS NOT NULL
-) ranked
-WHERE row_num = 1
+
+      -- Filter on the RAW column, not a derived expression -- Snowflake can
+      -- prune on _dlt_load_id's own micro-partition metadata, not on a
+      -- function applied to it. This is what keeps the view cheap as raw grows.
+      AND _dlt_load_id > {{ watermark }}
+
+      -- Only loads dlt finished writing. Without this, a run landing mid-load
+      -- consumes a partial batch and the watermark skips the rest forever.
+      AND _dlt_load_id IN (
+            SELECT load_id
+            FROM {{ source('healthcare_raw', '_dlt_loads') }}
+            WHERE status = 0
+      )
+
+),
+
+deduped AS (
+
+    SELECT *
+    FROM unprocessed
+    -- GROUPS has no updated_at, so created_at is the best tiebreak available.
+    -- No name-based tiebreak: which row survives a same-load collision is
+    -- arbitrary-but-deterministic; dup_count_in_load flags that it happened.
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY group_id
+        ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
+    ) = 1
+
+),
+
+cleansed AS (
+
+    SELECT
+        group_id,
+        TRIM(group_name)                                                  AS group_name,
+        TRIM(group_type)                                                  AS group_type,
+        TRIM(sic_code)                                                     AS sic_code,
+        UPPER(TRIM(state))                                                 AS state,
+        DATE(effective_date)                                              AS effective_date,
+
+        -- Raw stores this as a string, and pandas' NaT (the ~10% of groups
+        -- with no termination) serialized as the literal string 'NaT'
+        -- instead of a real null. NULLIF strips it before DATE() ever tries
+        -- to parse it. Real fix belongs in load_to_snowflake.py (null out
+        -- NaT before loading) -- this is the staging-side symptom fix so the
+        -- pipeline doesn't need a raw reload to unblock.
+        TRY_TO_DATE(NULLIF(termination_date, 'NaT'))                     AS termination_date,
+
+        -- total_employees arrives already numeric (dlt infers it from
+        -- Parquet's native int64) -- TRY_TO_NUMBER was guarding against a
+        -- bad string value that can't actually occur here, and Snowflake's
+        -- TRY_CAST can't reliably narrow an already-numeric type to
+        -- TRY_TO_NUMBER's default NUMBER(38,0) anyway. Pass through as-is.
+        total_employees,
+
+        TRIM(broker_id)                                                   AS broker_id,
+
+        -- Derived, not sourced: NULL or future termination_date reads as
+        -- active. Time-dependent since it's evaluated in a view against
+        -- CURRENT_DATE -- it only refreshes when a load makes this row
+        -- pending again, so don't expect same-day accuracy the day a group
+        -- actually terminates with no new load to trigger a re-read.
+        CASE
+            WHEN termination_date IS NULL        THEN TRUE
+            WHEN termination_date > CURRENT_DATE  THEN TRUE
+            ELSE FALSE
+        END                                                               AS is_active,
+
+        -- Despite the name this is NOT a change-tracking timestamp -- the
+        -- generator sets it equal to effective_date for every row. Don't
+        -- treat it as "when this record was last touched."
+        created_at                                                        AS raw_created_at,
+
+        dup_count_in_load,
+        _dlt_load_id                                                      AS src_load_id,
+        {{ dlt_load_timestamp() }}                                        AS loaded_at
+
+    FROM deduped
+
+)
+
+SELECT
+    c.* EXCLUDE (dup_count_in_load),
+
+    NULLIF(
+        ARRAY_TO_STRING(
+            ARRAY_CONSTRUCT_COMPACT(
+                CASE WHEN c.group_name IS NULL                   THEN 'missing_group_name' END,
+                CASE WHEN c.group_type IS NULL                   THEN 'missing_group_type' END,
+                CASE WHEN c.sic_code IS NULL                     THEN 'missing_sic_code'   END,
+                CASE WHEN c.state IS NULL                        THEN 'missing_state'      END,
+                CASE WHEN c.state IS NOT NULL
+                      AND c.state NOT IN ({{ state_list }})      THEN 'invalid_state'      END,
+                CASE WHEN c.total_employees IS NOT NULL
+                      AND c.total_employees <= 0                 THEN 'invalid_employee_count' END,
+                CASE WHEN c.effective_date IS NULL               THEN 'missing_effective_date' END,
+                -- Not structural: a group signed today with coverage starting
+                -- next quarter is a legitimate record, not corrupt data. But
+                -- it's still worth flagging -- dim_group has to clamp against
+                -- it or a same-week correction can close v1 before it opens.
+                CASE WHEN c.effective_date IS NOT NULL
+                      AND c.effective_date > CURRENT_DATE         THEN 'future_effective_date' END,
+                CASE WHEN c.termination_date IS NOT NULL
+                      AND c.termination_date < c.effective_date   THEN 'termination_before_effective' END,
+                CASE WHEN c.dup_count_in_load > 1                 THEN 'duplicate_group_id_in_load' END
+            ),
+            ', '
+        ),
+        ''
+    )                                                                     AS dq_issues,
+
+    -- STRUCTURAL validity only. dim_group filters on this, so anything FALSE
+    -- here is excluded from the dimension entirely.
+    --
+    -- effective_date is structural, not just completeness: dim_group's first
+    -- version uses it to seed scd_valid_from, so a missing value breaks the
+    -- versioning bootstrap itself, not just a reporting field. A termination
+    -- date before the effective date is a logical impossibility, not a
+    -- judgment call. A FUTURE effective_date is deliberately NOT struck down
+    -- here -- excluding it would drop legitimate not-yet-active groups from
+    -- the dimension entirely. dim_group clamps it instead (LEAST against
+    -- load time) so it can't invert scd_valid_to < scd_valid_from on v1.
+    -- Missing group_name/type/sic_code/state/employee count are completeness
+    -- problems -- reported in dq_issues, still flow through.
+    CASE
+        WHEN c.effective_date IS NULL                             THEN FALSE
+        WHEN c.termination_date IS NOT NULL
+             AND c.termination_date < c.effective_date            THEN FALSE
+        ELSE TRUE
+    END                                                                   AS is_valid
+
+FROM cleansed c

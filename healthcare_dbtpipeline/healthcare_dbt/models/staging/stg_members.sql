@@ -1,40 +1,121 @@
+{#-
+    stg_members — cleansing + dedupe view over healthcare_raw.MEMBERS
+
+    Materialized as a VIEW and filtered to the loads that dim_member has NOT
+    yet consumed. There is no post-hook here: a view has no batch of its own
+    to record, and advancing the watermark at build time would empty the view
+    before the dimension ever read it. dim_member owns the bookmark and
+    advances it only after its rows are safely written.
+
+    Selecting from this view therefore means "unprocessed member changes",
+    not "all members". Anything needing current state for every member should
+    read dim_member (valid_to IS NULL), not this.
+-#}
+
+{{ config(materialized='view') }}
+
+{%- set us_states = [
+    'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
+    'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
+    'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
+    'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
+    'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
+    'DC','PR','GU','VI','AS','MP'
+] -%}
+
+{%- set state_list = "'" ~ us_states | join("','") ~ "'" -%}
+
+{#- Consumer's bookmark. COALESCE so a missing control row fails OPEN
+    (reprocess everything) rather than silently returning zero rows. -#}
+{%- set watermark -%}
+COALESCE(
+    (SELECT last_load_id FROM {{ target.schema }}.etl_control WHERE model_name = 'dim_member'),
+    '0'
+)
+{%- endset -%}
+
+
+WITH unprocessed AS (
+
+    SELECT *
+    FROM {{ source('healthcare_raw', 'MEMBERS') }}
+    WHERE member_id IS NOT NULL
+      AND subscriber_id IS NOT NULL
+
+      -- Filter on the RAW column, not on dlt_load_timestamp(). Snowflake keeps
+      -- min/max metadata per micro-partition on _dlt_load_id itself and cannot
+      -- prune on a function applied to it. This predicate is the entire reason
+      -- the model stays cheap as raw grows.
+      -- dlt load IDs are fixed-width epoch-second strings, so lexical order
+      -- matches chronological order.
+      AND _dlt_load_id > {{ watermark }}
+
+      -- Only loads dlt finished writing. Without this, a dbt run that lands
+      -- mid-load consumes a partial batch and the watermark skips the rest.
+      AND _dlt_load_id IN (
+            SELECT load_id
+            FROM {{ source('healthcare_raw', '_dlt_loads') }}
+            WHERE status = 0
+      )
+
+),
+
+deduped AS (
+
+    SELECT *
+    FROM unprocessed
+    -- created_at does NOT change when a record is updated, so it cannot break
+    -- ties between two versions of a member inside one load. updated_at can.
+    -- _dlt_id is the final tiebreak so the result is deterministic on a rerun.
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY member_id
+        ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
+    ) = 1
+
+),
+
+cleansed AS (
+
     SELECT
         member_id,
         subscriber_id,
 
-        -- SSN: strip dashes, default invalid values to '000000000'
+        -- NULL, not '000000000': a shared sentinel collides every bad-SSN
+        -- member into one identity for any downstream matching logic.
         CASE
-            WHEN ssn IS NULL                                                    THEN '000000000'
-            WHEN LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9                      THEN '000000000'
-            WHEN NOT REGEXP_LIKE(TRIM(REPLACE(ssn, '-', '')), '^[0-9]+$')       THEN '000000000'
+            WHEN ssn IS NULL                                              THEN NULL
+            WHEN LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9                 THEN NULL
+            WHEN NOT REGEXP_LIKE(TRIM(REPLACE(ssn, '-', '')), '^[0-9]+$') THEN NULL
             ELSE TRIM(REPLACE(ssn, '-', ''))
-        END AS ssn,
+        END                                                               AS ssn,
 
-        TRIM(first_name)                                                        AS first_name,
-        TRIM(last_name)                                                         AS last_name,
-        TRIM(middle_name)                                                       AS middle_name,
-        DATE(date_of_birth)                                                     AS date_of_birth,
+        TRIM(first_name)                                                  AS first_name,
+        TRIM(last_name)                                                   AS last_name,
+        TRIM(middle_name)                                                 AS middle_name,
+        DATE(date_of_birth)                                               AS date_of_birth,
 
-        -- age derived from date_of_birth
-        DATEDIFF('year', DATE(date_of_birth), CURRENT_DATE)                    AS age,
+        -- DATEDIFF('year', ...) counts calendar-year boundaries crossed, not
+        -- completed years, so it overstates age for anyone who has not had
+        -- their birthday yet this year. Month arithmetic is correct.
+        FLOOR(DATEDIFF('month', DATE(date_of_birth), CURRENT_DATE) / 12)   AS age,
 
-        CASE
-            WHEN UPPER(TRIM(gender)) = 'M' THEN 'Male'
-            WHEN UPPER(TRIM(gender)) = 'F' THEN 'Female'
+        CASE UPPER(TRIM(gender))
+            WHEN 'M' THEN 'Male'
+            WHEN 'F' THEN 'Female'
             ELSE 'Unknown'
-        END                                                                     AS gender,
+        END                                                               AS gender,
 
-        TRIM(race_ethnicity)                                                    AS race_ethnicity,
-        TRIM(preferred_language)                                                AS preferred_language,
-        TRIM(address_line1)                                                     AS address_line1,
-        TRIM(address_line2)                                                     AS address_line2,
-        TRIM(city)                                                              AS city,
-        TRIM(state)                                                             AS state,
-        TRIM(zip_code)                                                          AS zip_code,
-        TRIM(REPLACE(phone, '-', ''))                                           AS phone,
-        TRIM(email)                                                             AS email,
-        TRIM(group_id)                                                          AS group_id,
-        TRIM(relationship_code)                                                 AS relationship_code,
+        TRIM(race_ethnicity)                                              AS race_ethnicity,
+        TRIM(preferred_language)                                          AS preferred_language,
+        TRIM(address_line1)                                               AS address_line1,
+        TRIM(address_line2)                                               AS address_line2,
+        TRIM(city)                                                        AS city,
+        UPPER(TRIM(state))                                                AS state,
+        TRIM(zip_code)                                                    AS zip_code,
+        TRIM(REPLACE(phone, '-', ''))                                     AS phone,
+        LOWER(TRIM(email))                                                AS email,
+        TRIM(group_id)                                                    AS group_id,
+        TRIM(relationship_code)                                           AS relationship_code,
 
         CASE TRIM(relationship_code)
             WHEN '18' THEN 'Self'
@@ -43,59 +124,58 @@
             WHEN '53' THEN 'Life Partner'
             WHEN 'G8' THEN 'Other'
             ELSE 'Unknown'
-        END                                                                     AS relationship_description,
+        END                                                               AS relationship_description,
 
-        TRIM(medicare_beneficiary_id)                                           AS medicare_beneficiary_id,
-        TRIM(medicaid_id)                                                       AS medicaid_id,
-        created_at                                                              AS raw_created_at,
-        updated_at                                                              AS raw_updated_at,
-        {{ dlt_load_timestamp() }}                                                 AS loaded_at,
+        TRIM(medicare_beneficiary_id)                                     AS medicare_beneficiary_id,
+        TRIM(medicaid_id)                                                 AS medicaid_id,
 
-        -- dq_issues: concatenate all issues found on this row
-        NULLIF(TRIM(CONCAT(
-            CASE WHEN date_of_birth IS NULL                                             THEN 'missing_dob, '       ELSE '' END,
-            CASE WHEN DATE(date_of_birth) > CURRENT_DATE                                THEN 'future_dob, '        ELSE '' END,
-            CASE WHEN ssn IS NULL                                                       THEN 'missing_ssn, '       ELSE '' END,
-            CASE WHEN ssn IS NOT NULL AND LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9     THEN 'invalid_ssn, '       ELSE '' END,
-            CASE WHEN ssn IS NOT NULL AND NOT REGEXP_LIKE(TRIM(REPLACE(ssn, '-', '')), '^[0-9]+$') THEN 'non_numeric_ssn, ' ELSE '' END,
-            CASE WHEN email IS NULL                                                     THEN 'missing_email, '     ELSE '' END,
-            CASE WHEN state IS NULL                                                    THEN 'missing_state, '     ELSE '' END,
-            CASE WHEN state IS NOT NULL AND UPPER(TRIM(state)) NOT IN (
-                'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
-                'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-                'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-                'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-                'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
-                'DC','PR','GU','VI','AS','MP'
-            ) THEN 'invalid_state, ' ELSE '' END
-        ), ', '), '')                                                           AS dq_issues,
+        created_at                                                        AS raw_created_at,
+        updated_at                                                        AS raw_updated_at,
 
-        -- is_valid: false if any dq issue exists
-        CASE
-            WHEN date_of_birth IS NULL                                          THEN FALSE
-            WHEN DATE(date_of_birth) > CURRENT_DATE                             THEN FALSE
-            WHEN ssn IS NULL                                                    THEN FALSE
-            WHEN ssn IS NOT NULL AND LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9  THEN FALSE
-            WHEN ssn IS NOT NULL AND NOT REGEXP_LIKE(TRIM(REPLACE(ssn, '-', '')), '^[0-9]+$') THEN FALSE
-            WHEN email IS NULL                                                  THEN FALSE
-            WHEN state IS NULL                                                 THEN FALSE
-            WHEN UPPER(TRIM(state)) NOT IN (
-                'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
-                'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
-                'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
-                'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
-                'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY',
-                'DC','PR','GU','VI','AS','MP'
-            ) THEN FALSE
-            ELSE TRUE
-        END                                                                     AS is_valid
+        _dlt_load_id                                                      AS src_load_id,
+        {{ dlt_load_timestamp() }}                                        AS loaded_at
 
-    FROM (
-        SELECT
-            *,
-            ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY {{ dlt_load_timestamp() }} DESC, created_at DESC) AS row_num
-        FROM {{ source('healthcare_raw', 'MEMBERS') }}
-        WHERE member_id IS NOT NULL
-          AND subscriber_id IS NOT NULL
-    ) ranked
-    WHERE row_num = 1
+    FROM deduped
+
+)
+
+SELECT
+    c.*,
+
+    -- ARRAY_CONSTRUCT_COMPACT drops the NULLs from non-matching CASEs, so
+    -- there is no trailing-separator cleanup to get wrong.
+    NULLIF(
+        ARRAY_TO_STRING(
+            ARRAY_CONSTRUCT_COMPACT(
+                CASE WHEN c.date_of_birth IS NULL                THEN 'missing_dob'      END,
+                CASE WHEN c.date_of_birth > CURRENT_DATE         THEN 'future_dob'       END,
+                CASE WHEN c.date_of_birth < DATE '1900-01-01'    THEN 'implausible_dob'  END,
+                CASE WHEN c.ssn IS NULL                          THEN 'missing_or_invalid_ssn' END,
+                CASE WHEN c.email IS NULL                        THEN 'missing_email'    END,
+                CASE WHEN c.state IS NULL                        THEN 'missing_state'    END,
+                CASE WHEN c.state IS NOT NULL
+                      AND c.state NOT IN ({{ state_list }})      THEN 'invalid_state'    END,
+                CASE WHEN c.zip_code IS NOT NULL
+                      AND NOT REGEXP_LIKE(c.zip_code, '^[0-9]{5}(-?[0-9]{4})?$')
+                                                                 THEN 'invalid_zip'      END
+            ),
+            ', '
+        ),
+        ''
+    )                                                                     AS dq_issues,
+
+    -- STRUCTURAL validity only. dim_member filters on this, so anything
+    -- FALSE here is excluded from the dimension entirely and that member
+    -- silently freezes at whatever version they last had.
+    --
+    -- Missing email / missing SSN / missing state are completeness problems,
+    -- not identity problems -- a large share of members legitimately have no
+    -- email on file. They are reported in dq_issues and still flow through.
+    -- Only genuinely corrupt rows are blocked.
+    CASE
+        WHEN c.date_of_birth > CURRENT_DATE            THEN FALSE
+        WHEN c.date_of_birth < DATE '1900-01-01'       THEN FALSE
+        ELSE TRUE
+    END                                                                   AS is_valid
+
+FROM cleansed c

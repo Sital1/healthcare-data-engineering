@@ -1,6 +1,263 @@
+{#-
+    dim_group — single-time-pair SCD2 group dimension
+
+    Not bitemporal, unlike dim_member: GROUPS has no updated_at, so there is
+    no ongoing business-time signal to split from load time. One interval
+    (scd_valid_from/scd_valid_to) instead of two, with valid_from_source
+    recording where that interval's start actually came from -- 'effective_date'
+    on a group's first version (a real business date), 'load_time' on every
+    version after (no better signal exists once a group already has history).
+
+    scd_valid_from on a first version is LEAST(effective_date, loaded_at), not
+    effective_date alone. A future-dated effective_date is a legitimate record
+    (coverage signed today, starting next quarter) -- stg_groups deliberately
+    does not fail it out via is_valid. But seeding scd_valid_from with a future
+    date means any correction arriving before that date closes v1 with
+    scd_valid_to < scd_valid_from, an interval that ends before it begins. The
+    clamp caps the seed at "no later than when we actually learned about it."
+
+    "First version" is NOT the same test as "no open row": a group whose SCD2
+    attributes just changed also has no open row (pre-hook A closed it), but
+    it has history -- its next version must seed from load time, not
+    effective_date. ever_seen (any row ever, open or closed) vs current_dim
+    (open row only) is what tells them apart.
+
+    ORDER OF OPERATIONS on an incremental run:
+      1. pre-hook A : close SCD2-changed rows (sets scd_valid_to)
+      2. pre-hook B : overwrite SCD1 columns on rows still open
+      3. model SQL  : insert new versions for groups with no open row
+      4. post-hooks : self-register, advance last_load_id
+
+    Step 3 depends on step 1 having already run, same as dim_member: a group
+    whose SCD2 attributes changed no longer has an open row by the time the
+    model SELECT executes, which is what makes it qualify as "new" alongside
+    genuinely new groups.
+
+    is_active is deliberately NOT tracked here -- same reasoning that dropped
+    age from dim_member. It's a view-time computation against CURRENT_DATE, so
+    its value drifts purely with the calendar, with no real source change
+    behind it. Versioning it means the calendar itself can manufacture a
+    phantom version boundary dated to whenever a load happened to run, not to
+    the real termination_date -- or, if nothing else ever makes the group
+    reprocess, the termination event never gets captured at all. The
+    dimension stores termination_date (the fact); a consumer derives
+    is_active from it at read time (termination_date IS NULL OR
+    termination_date > CURRENT_DATE) instead of trusting a stored value that
+    can go stale the moment the calendar turns.
+
+    group_key hashes in src_load_id alongside group_id/scd_valid_from. Every
+    v2+ row in a run shares one run_ts, so scd_valid_from alone isn't
+    row-distinct -- two versions for the same group inserted in a single run
+    (the queued replay path will do exactly this) would otherwise collide on
+    the same key and one would silently overwrite the other via merge.
+-#}
+
+{%- set scd2_cols = [
+    'group_name', 'sic_code', 'state', 'effective_date', 'termination_date',
+    'total_employees'
+] -%}
+
+{%- set scd1_cols = [
+    'group_type', 'broker_id'
+] -%}
+
+{%- set run_ts = "TO_TIMESTAMP_NTZ('" ~ run_started_at.strftime('%Y-%m-%d %H:%M:%S') ~ "')" -%}
+
+{%- set scd2_hash_src -%}
+MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd2_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
+{%- endset -%}
+
+{%- set scd1_hash_src -%}
+MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd1_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
+{%- endset -%}
+
+
+{#- ---------- pre-hook A: close SCD2-changed rows ---------- -#}
+{%- set hook_close_scd2 -%}
+{% if is_incremental() %}
+UPDATE {{ this }} AS dm
+SET
+    scd_valid_to   = {{ run_ts }},
+    dbt_updated_at = {{ run_ts }}
+FROM {{ ref('stg_groups') }} AS src
+WHERE dm.group_id = src.group_id
+  AND dm.scd_valid_to IS NULL
+  AND src.is_valid = TRUE
+  AND dm.attr_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
+        {% for c in scd2_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
+      )))
+{% endif %}
+{%- endset -%}
+
+
+{#- ---------- pre-hook B: SCD1 overwrite in place ---------- -#}
+{%- set hook_update_scd1 -%}
+{% if is_incremental() %}
+UPDATE {{ this }} AS dm
+SET
+{%- for c in scd1_cols %}
+    {{ c }} = src.{{ c }},
+{%- endfor %}
+    scd1_hash      = MD5(TO_JSON(ARRAY_CONSTRUCT(
+        {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
+      ))),
+    src_load_id    = src.src_load_id,
+    dbt_updated_at = {{ run_ts }}
+FROM {{ ref('stg_groups') }} AS src
+WHERE dm.group_id = src.group_id
+  AND dm.scd_valid_to IS NULL
+  AND src.is_valid = TRUE
+  AND dm.scd1_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
+        {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
+      )))
+{% endif %}
+{%- endset -%}
+
+
+{#- ---------- post-hook A: self-register in etl_control ---------- -#}
+{%- set hook_register -%}
+MERGE INTO {{ target.schema }}.etl_control AS ctl
+USING (SELECT 'dim_group' AS model_name) AS s
+   ON ctl.model_name = s.model_name
+WHEN NOT MATCHED THEN INSERT (model_name, last_load_id, last_run_at, rows_processed)
+     VALUES ('dim_group', '0', NULL, NULL)
+{%- endset -%}
+
+
+{#- ---------- post-hook B: advance the load-id bookmark ---------- -#}
+{%- set hook_watermark -%}
+UPDATE {{ target.schema }}.etl_control
+SET
+    last_load_id = GREATEST(
+        COALESCE(last_load_id, '0'),
+        COALESCE((SELECT MAX(src_load_id) FROM {{ this }}), '0')
+    ),
+    last_run_at    = {{ run_ts }},
+    rows_processed = (
+        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {{ run_ts }}
+    )
+WHERE model_name = 'dim_group'
+{%- endset -%}
+
+
+{{
+    config(
+        materialized     = 'incremental',
+        unique_key       = 'group_key',
+        incremental_strategy = 'merge',
+        on_schema_change = 'fail',
+        pre_hook  = [hook_close_scd2, hook_update_scd1],
+        post_hook = [hook_register, hook_watermark]
+    )
+}}
+
+
+{% if is_incremental() %}
+
+WITH src AS (
+
+    -- No watermark filter: the view is already scoped to unprocessed loads.
+    SELECT * FROM {{ ref('stg_groups') }} WHERE is_valid = TRUE
+
+),
+
+-- Rows with an open version right now. A group in here is NOT new -- either
+-- unchanged (won't reach this query at all) or SCD1-only (pre-hook B already
+-- handled it).
+current_dim AS (
+
+    SELECT group_id
+    FROM {{ this }}
+    WHERE scd_valid_to IS NULL
+
+),
+
+-- Every group_id this dimension has EVER produced a row for, open or closed.
+-- The distinguishing test for "first version" -- current_dim alone can't
+-- tell a brand-new group from one just closed by pre-hook A.
+ever_seen AS (
+
+    SELECT DISTINCT group_id
+    FROM {{ this }}
+
+),
+
+candidates AS (
+
+    SELECT
+        src.*,
+        (es.group_id IS NULL) AS is_first_version
+    FROM src
+    LEFT JOIN current_dim dm ON dm.group_id = src.group_id
+    LEFT JOIN ever_seen   es ON es.group_id = src.group_id
+    -- Sole live condition, same shape as dim_member: groups whose SCD2
+    -- attributes changed were closed by pre-hook A and have no open row,
+    -- landing here alongside genuinely new groups.
+    WHERE dm.group_id IS NULL
+
+),
+
+resolved AS (
+
+    SELECT
+        *,
+        CASE
+            WHEN is_first_version THEN LEAST(effective_date, loaded_at)
+            ELSE {{ run_ts }}
+        END AS scd_valid_from,
+        CASE
+            WHEN is_first_version THEN 'effective_date'
+            ELSE 'load_time'
+        END AS valid_from_source
+    FROM candidates
+
+)
+
 SELECT
-group_id,
-group_name, group_type, sic_code, state,
-effective_date, termination_date, total_employees, broker_id
-FROM {{ ref('stg_groups') }}
-WHERE is_valid = TRUE
+    {{ dbt_utils.generate_surrogate_key(['group_id', 'scd_valid_from', 'src_load_id']) }} AS group_key,
+    group_id,
+
+    {%- for c in scd2_cols %}
+    {{ c }},
+    {%- endfor %}
+    {%- for c in scd1_cols %}
+    {{ c }},
+    {%- endfor %}
+
+    {{ scd2_hash_src }}         AS attr_hash,
+    {{ scd1_hash_src }}         AS scd1_hash,
+
+    scd_valid_from,
+    CAST(NULL AS TIMESTAMP_NTZ) AS scd_valid_to,
+    valid_from_source,
+    src_load_id,
+    {{ run_ts }}                AS dbt_updated_at
+
+FROM resolved
+
+{% else %}
+
+SELECT
+    {{ dbt_utils.generate_surrogate_key(['src.group_id', 'LEAST(src.effective_date, src.loaded_at)', 'src.src_load_id']) }} AS group_key,
+    src.group_id,
+
+    {%- for c in scd2_cols %}
+    src.{{ c }},
+    {%- endfor %}
+    {%- for c in scd1_cols %}
+    src.{{ c }},
+    {%- endfor %}
+
+    {{ scd2_hash_src }}            AS attr_hash,
+    {{ scd1_hash_src }}            AS scd1_hash,
+
+    LEAST(src.effective_date, src.loaded_at) AS scd_valid_from,
+    CAST(NULL AS TIMESTAMP_NTZ)    AS scd_valid_to,
+    'effective_date'               AS valid_from_source,
+    src.src_load_id                AS src_load_id,
+    {{ run_ts }}                   AS dbt_updated_at
+
+FROM {{ ref('stg_groups') }} AS src
+WHERE src.is_valid = TRUE
+
+{% endif %}

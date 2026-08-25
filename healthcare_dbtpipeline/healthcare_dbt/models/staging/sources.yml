@@ -16,4 +16,7 @@ sources:
       - name: PLANS
       - name: PCP_REFERENCE
       - name: PREMIUM_BILLING
+      - name: _dlt_loads
+        config:
+          loaded_at_field: null
 
