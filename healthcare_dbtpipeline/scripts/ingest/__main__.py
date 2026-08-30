@@ -1,0 +1,205 @@
+"""
+CLI:  python -m ingest <subcommand>
+
+  load             build (optional) + load a batch into HEALTHCARE.RAW
+  build-batch      write a delta batch to disk without loading (inspection)
+  validate         check a load_id landed and is downstream-visible
+  watermark show   print etl_control
+  rewind-watermark move a model's last_load_id backward (backfill)
+
+Exit codes: 0 ok | 1 validation/assertion failure | 2 operational fault
+            (missing file, connection) | 3 bad CLI args.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import random
+import sys
+from pathlib import Path
+
+from . import config
+from .batch import build_batch, load_base, parse_run_date, write_batch
+from .scenarios import Ctx, get as get_scenario
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("ingest")
+
+
+def _latest_committed_load_id() -> str | None:
+    from .snowflake_io import query
+    raw = f"{config.HEALTHCARE_DB}.{config.RAW_SCHEMA}"
+    rows = query(f"SELECT MAX(load_id) AS m FROM {raw}._dlt_loads WHERE status = 0")
+    return rows[0]["M"] if rows and rows[0]["M"] else None
+
+
+def cmd_load(a: argparse.Namespace) -> int:
+    from .pipeline import run_load
+
+    if a.mode == "merge" and not a.allow_merge:
+        log.error("merge mode is not compatible with this architecture "
+                  "(would delete prior RAW batches). Pass --allow-merge to force.")
+        return 3
+    if a.source == "api":
+        log.error("--source api lands in Phase B (api-mock service not built yet)")
+        return 3
+
+    scenario = get_scenario(a.scenario)
+    run_date = parse_run_date(a.run_date)
+    rng = random.Random(run_date.toordinal())
+    tables = config.parse_tables(a.tables)
+    explicit_tables = None if (a.tables or "all").lower() == "all" else tables
+
+    # --- operational scenarios: act at the config layer, no batch ---
+    if scenario.name == "missing_file":
+        missing = Path("/opt/airflow/data/__missing__")
+        log.info("missing_file: loading from absent dir %s", missing)
+        try:
+            run_load(missing, ["members"], mode="append")
+        except FileNotFoundError as e:
+            log.error("expected failure: %s", e)
+            return 2
+        log.error("missing_file scenario did NOT fail -- check the path")
+        return 1
+
+    # --- baseline: emit nothing, just surface the last good load ---
+    if scenario.name == "baseline":
+        lid = _latest_committed_load_id()
+        if not lid:
+            log.error("no committed load exists yet -- run a real load first")
+            return 1
+        log.info("baseline: no batch emitted; last committed load_id = %s", lid)
+        if a.emit_load_id:
+            print(lid)
+        return 0
+
+    # --- full replace (bootstrap / migration) ---
+    if a.mode == "replace":
+        res = run_load(config.resolve_data_dir(a.data_dir), tables,
+                       mode="replace", refresh=a.refresh)
+        log.info("replace load %s: %s", res.load_id, res.rows_by_table)
+        if a.emit_load_id:
+            print(res.load_id)
+        return 0
+
+    # --- data scenario: build_batch -> scenario.fn -> write -> append load ---
+    base = load_base(config.resolve_data_dir(a.data_dir), list(config.TABLES))
+    build_tables = [t for t in scenario.build_tables if t in tables] or scenario.build_tables
+    n_new = a.new_rows if scenario.n_new_from == "new_rows" else 0
+    n_changed = a.changed_rows if scenario.n_changed_from == "changed_rows" else 0
+
+    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng)
+    ctx = Ctx(run_date=run_date, rng=rng, explicit_tables=explicit_tables,
+              n_changed=a.changed_rows)
+    frames = scenario.fn(frames, base, ctx)
+
+    if not frames:
+        log.error("scenario '%s' produced an empty batch (check --tables/--new-rows/"
+                  "--changed-rows)", scenario.name)
+        return 1
+
+    out_dir = config.work_dir() / "batch"
+    write_batch(frames, config.resolve_data_dir(a.data_dir), out_dir)
+    res = run_load(out_dir, list(frames), mode="append")
+    log.info("scenario=%s load=%s rows=%s", scenario.name, res.load_id, res.rows_by_table)
+    if a.emit_load_id:
+        print(res.load_id)
+    return 0
+
+
+def cmd_build_batch(a: argparse.Namespace) -> int:
+    scenario = get_scenario(a.scenario)
+    run_date = parse_run_date(a.run_date)
+    rng = random.Random(run_date.toordinal())
+    tables = config.parse_tables(a.tables)
+    explicit_tables = None if (a.tables or "all").lower() == "all" else tables
+    base = load_base(config.resolve_data_dir(a.data_dir), list(config.TABLES))
+    build_tables = [t for t in scenario.build_tables if t in tables] or scenario.build_tables
+    n_new = a.new_rows if scenario.n_new_from == "new_rows" else 0
+    n_changed = a.changed_rows if scenario.n_changed_from == "changed_rows" else 0
+    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng)
+    frames = scenario.fn(frames, base,
+                         Ctx(run_date=run_date, rng=rng, explicit_tables=explicit_tables,
+                             n_changed=a.changed_rows))
+    out = Path(a.out) if a.out else config.work_dir() / "batch"
+    written = write_batch(frames, config.resolve_data_dir(a.data_dir), out)
+    log.info("wrote %s to %s", {t: len(frames[t]) for t in written}, out)
+    return 0
+
+
+def cmd_validate(a: argparse.Namespace) -> int:
+    from .validate import validate
+    return validate(a.load_id, config.parse_tables(a.tables), a.expect)
+
+
+def cmd_watermark(a: argparse.Namespace) -> int:
+    from .watermark import show
+    return show()
+
+
+def cmd_rewind(a: argparse.Namespace) -> int:
+    from .watermark import rewind
+    return rewind(a.model, a.to, a.to_timestamp, a.force, a.dry_run)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ingest", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def batch_args(sp):
+        sp.add_argument("--tables", default="all")
+        sp.add_argument("--data-dir")
+        sp.add_argument("--scenario", default="baseline")
+        sp.add_argument("--new-rows", type=int, default=20)
+        sp.add_argument("--changed-rows", type=int, default=5)
+        sp.add_argument("--run-date")
+
+    sp = sub.add_parser("load", help="build (optional) + load a batch")
+    batch_args(sp)
+    sp.add_argument("--mode", choices=["replace", "append", "merge"], default="append")
+    sp.add_argument("--refresh", action="store_true", help="replace mode: drop+recreate RAW tables")
+    sp.add_argument("--allow-merge", action="store_true")
+    sp.add_argument("--source", choices=["parquet", "api"], default="parquet")
+    sp.add_argument("--emit-load-id", action="store_true", help="print only the load id as the last line")
+    sp.set_defaults(func=cmd_load)
+
+    sp = sub.add_parser("build-batch", help="write a delta batch without loading")
+    batch_args(sp)
+    sp.add_argument("--out")
+    sp.set_defaults(func=cmd_build_batch)
+
+    sp = sub.add_parser("validate", help="check a load landed")
+    sp.add_argument("--load-id", required=True)
+    sp.add_argument("--tables", default="all")
+    sp.add_argument("--expect", choices=["batch", "replace"], default="batch")
+    sp.set_defaults(func=cmd_validate)
+
+    sp = sub.add_parser("watermark", help="print etl_control")
+    sp.add_argument("action", choices=["show"])
+    sp.set_defaults(func=cmd_watermark)
+
+    sp = sub.add_parser("rewind-watermark", help="move a model's last_load_id backward")
+    sp.add_argument("--model", required=True)
+    sp.add_argument("--to", help="target load_id")
+    sp.add_argument("--to-timestamp", help="ISO ts; resolves to MIN committed load_id on/after")
+    sp.add_argument("--force", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_rewind)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except FileNotFoundError as e:
+        log.error("operational fault: %s", e)
+        return 2
+    except ValueError as e:
+        log.error("bad input: %s", e)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

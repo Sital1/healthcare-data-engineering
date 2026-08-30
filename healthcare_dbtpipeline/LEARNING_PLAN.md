@@ -361,6 +361,7 @@ Build and test each of these explicitly:
 - **dbt packages:** Add `dbt-utils` from dbt Hub, use `dbt_utils.generate_surrogate_key()` for surrogate keys
 - **Audit table:** Log every dbt run (model name, row count, duration, status) to `MARTS.DBT_RUN_LOG`
 - **Alerting:** Add a final DAG task that queries the audit table and sends a summary (print to log for now)
+- **Batch-scoped tests:** Right now `dbt test --select marts.core` full-scans every fact table on every run. Scope the point-in-time key tests (`member_key`/`plan_key`/`group_key`/`provider_key` not_null) to the current batch via a `where:` config keyed off a `batch_cutoff` var. Airflow passes the same `--vars '{batch_cutoff: {{ data_interval_start }} }'` to **both** `dbt run` and `dbt test` so the boundary is identical (can't key off `etl_control.last_load_id` — the fact's post-hook already advanced it by test time; can't key off `run_started_at` — differs between the run and test invocations). Blind spot this creates: an SCD2 correction to a dim can retroactively break an *untouched* old fact row's join, which a batch-scoped test never re-checks — so also keep a `full_scan: true` var that no-ops the `where`, run on a nightly/weekly schedule. Fast scoped tests gate each batch; full scan catches drift.
 - **dbt Cloud (optional):** Connect your project to dbt Cloud free tier for the IDE and scheduled job UI
 
 ---
@@ -370,17 +371,20 @@ Build and test each of these explicitly:
 - [x] Snowflake + dbt connected and `dbt debug` green
 - [x] 7 staging models with sources.yml
 - [x] Generic tests on all staging models
-- [~] At least 3 custom singular tests — pivoted to generic `dbt_utils` tests instead (`accepted_range`, `expression_is_true`); genuinely zero singular `.sql` tests remain. Decide: write a few anyway for the deliverable, or treat this as superseded and drop the requirement.
+- [~] At least 3 custom singular tests — **tabled, explicitly undecided (2026-08-25).** Everything moved to generic `dbt_utils` tests (`accepted_range`, `expression_is_true`); zero singular `.sql` tests remain. Not dropped, not fulfilled — revisit later.
 - [~] ~~Snapshots for at least 2 dimension tables~~ — dropped `dbt snapshot` entirely in favor of hand-rolled SCD2 (see Step 2.8) for a genuinely append-only raw layer and fully custom/debuggable comparison logic. All 4 dimensions (`dim_member`, `dim_group`, `dim_plan`, `dim_provider`) do this, more than the original "2 dimension tables" ask — arguably exceeds the spirit of the deliverable even though it doesn't literally use `dbt snapshot`.
-- [ ] 1 seed table used in a model — `state_codes` earmarked (Step 2.9), not started; currently a `dbt_project.yml` var as a stopgap
+- [ ] 1 seed table used in a model — `state_codes` earmarked (Step 2.9), tabled for now (2026-08-25); currently a `dbt_project.yml` var as a stopgap
 - [x] Incremental model for `fact_enrollment` — done, plus `fact_pcp_assignment`/`fact_billing` (not in the original ask) using the same pattern
-- [x] Full mart layer rebuilt in dbt — 4 dims + 3 facts, all compiling clean; ran against Snowflake for the first time 2026-08-25, still working through real data issues (`NaT` string artifacts, numeric type mismatches) as they surface
+- [x] Full mart layer rebuilt in dbt and run end-to-end against Snowflake (2026-08-25). `dbt run --full-refresh` green. `dbt test` surfaces real, understood results, not silent — see the point-in-time join note below.
 - [ ] `dbt docs serve` showing complete lineage — not started
-- [ ] Airflow DAG running the full pipeline — not started
+- [ ] Airflow DAG running the full pipeline — **starting now (2026-08-25)**
 - [ ] Retry + SLA config on the DAG — not started
 - [ ] At least 2 failure scenarios tested — not started; late-arriving-record scenario has a known design gap already identified (see Phase 5 below)
 - [ ] Backfill demonstrated and verified idempotent — not started, though the control-table watermark mechanism (Step 2.7) is specifically what makes this possible: rewind `etl_control.last_load_id` to an earlier point, rerun
 - [ ] README explaining architecture decisions — not started (this file + project memory are the record so far, not yet distilled into a README)
+
+**Point-in-time join test results (2026-08-25) — real, diagnosed, not a pipeline bug:**
+`member_key`/`provider_key` test failures (82, 60, 40, 1046 across the three facts) trace exactly to the generator's intentionally-seeded `MBR_ORPHAN_*`/`PCP_INVALID_*` bad references — the safety net working as designed (see Step 3.1). `plan_key`/`group_key` failures (2545, 1991 on `fact_enrollment`) are a *different*, genuine finding: `plan_id`/`group_id` are always valid, real IDs in the generator, but an enrollment's `effective_date` is generated completely independently of the chosen plan's/group's own `effective_date`/`termination_date` window — nothing enforces that a plan/group was actually "in effect" yet when an enrollment references it. The point-in-time join is correctly refusing to resolve a dimension version that didn't exist at that date, rather than guessing. Real fix is in `generate_enrollment_data.py` (constrain plan/group selection to ones whose date range covers the enrollment's `effective_date`) — a data-generation change, not a dbt one. **Tabled for now** in favor of Airflow, same as seeds and the Unknown-member placeholder row.
 
 ---
 
