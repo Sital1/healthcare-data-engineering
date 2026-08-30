@@ -18,23 +18,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import dlt
-import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import config
-
-
-def _normalize(table: pa.Table) -> pa.Table:
-    """large_string/large_binary -> string/binary (cleaner Snowflake VARCHAR mapping)."""
-    fields = []
-    for f in table.schema:
-        if f.type == pa.large_string():
-            fields.append(f.with_type(pa.string()))
-        elif f.type == pa.large_binary():
-            fields.append(f.with_type(pa.binary()))
-        else:
-            fields.append(f)
-    return table.cast(pa.schema(fields))
 
 
 @dlt.source(name="healthcare_raw")
@@ -47,9 +33,13 @@ def healthcare_raw(
     data_dir = Path(data_dir)
     for t in tables:
         path = data_dir / f"{t}.parquet"
-        arrow = _normalize(pq.read_table(path))  # raises FileNotFoundError -> missing_file scenario
+        # Read as Arrow for faithful types, then .to_pylist() so dlt gets Python
+        # dicts with real None for nulls (never pandas NaT) AND routes through the
+        # normal normalizer, which adds _dlt_load_id / _dlt_id. The pure Arrow-table
+        # path skips those bookkeeping columns, and every stg_* view needs them.
+        rows = pq.read_table(path).to_pylist()  # FileNotFoundError -> missing_file scenario
         yield dlt.resource(
-            arrow,
+            rows,
             name=t,
             write_disposition=write_disposition,
             primary_key=config.BUSINESS_KEY[t] if use_primary_key else None,

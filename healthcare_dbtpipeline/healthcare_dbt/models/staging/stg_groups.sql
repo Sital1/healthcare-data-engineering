@@ -90,13 +90,12 @@ cleansed AS (
         UPPER(TRIM(state))                                                 AS state,
         DATE(effective_date)                                              AS effective_date,
 
-        -- Raw stores this as a string, and pandas' NaT (the ~10% of groups
-        -- with no termination) serialized as the literal string 'NaT'
-        -- instead of a real null. NULLIF strips it before DATE() ever tries
-        -- to parse it. Real fix belongs in load_to_snowflake.py (null out
-        -- NaT before loading) -- this is the staging-side symptom fix so the
-        -- pipeline doesn't need a raw reload to unblock.
-        TRY_TO_DATE(NULLIF(termination_date, 'NaT'))                     AS termination_date,
+        -- Real DATE column with real nulls now that RAW is loaded via the
+        -- ingest package's Arrow path (scripts/ingest/sources.py). The old
+        -- parquet -> to_dict("records") -> dlt path serialized pandas NaT as
+        -- the literal string 'NaT', which forced a TRY_TO_DATE(NULLIF(..))
+        -- guard here.
+        DATE(termination_date)                                          AS termination_date,
 
         -- total_employees arrives already numeric (dlt infers it from
         -- Parquet's native int64) -- TRY_TO_NUMBER was guarding against a

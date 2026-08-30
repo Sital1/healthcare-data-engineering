@@ -89,9 +89,9 @@ cleansed AS (
 
         DATE(effective_date)                                              AS effective_date,
 
-        -- Same NaT-as-string issue as stg_groups.termination_date -- see
-        -- that comment for the full explanation.
-        TRY_TO_DATE(NULLIF(termination_date, 'NaT'))                      AS termination_date,
+        -- Real DATE column now (ingest Arrow path) -- see stg_groups for the
+        -- old NaT-as-string history.
+        DATE(termination_date)                                           AS termination_date,
         TRIM(rx_bin)                                                      AS rx_bin,
         TRIM(rx_pcn)                                                      AS rx_pcn,
         TRIM(hios_plan_id)                                                AS hios_plan_id,

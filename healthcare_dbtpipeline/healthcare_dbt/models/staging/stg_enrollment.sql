@@ -86,15 +86,15 @@ cleansed AS (
         is_retro_enrollment,
         is_cobra,
 
-        -- Confirmed via INFORMATION_SCHEMA.COLUMNS (not assumed): unlike
-        -- termination_date/transaction_date on this same table (both real
-        -- TIMESTAMP_TZ), these three are TEXT -- dlt inferred them
-        -- differently, likely because they're null for such a large share
-        -- of rows (~94%+). Genuine NaT-as-string artifacts here.
-        TRY_TO_DATE(NULLIF(cobra_start_date, 'NaT'))                       AS cobra_start_date,
-        TRY_TO_DATE(NULLIF(cobra_end_date, 'NaT'))                         AS cobra_end_date,
+        -- All real DATE/TIMESTAMP columns now that RAW is loaded via the
+        -- ingest package's Arrow path. Previously these three landed as TEXT
+        -- with 'NaT' string literals for the ~94% null rows (dlt inferred
+        -- them from the old to_dict("records") path), which needed a
+        -- TRY_TO_DATE(NULLIF(..)) guard.
+        DATE(cobra_start_date)                                             AS cobra_start_date,
+        DATE(cobra_end_date)                                               AS cobra_end_date,
         dual_eligible,
-        TRY_TO_DATE(NULLIF(aging_out_term_date, 'NaT'))                    AS aging_out_term_date,
+        DATE(aging_out_term_date)                                          AS aging_out_term_date,
         TRIM(subscriber_relationship)                                      AS subscriber_relationship,
 
         CASE TRIM(subscriber_relationship)

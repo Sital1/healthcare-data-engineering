@@ -45,10 +45,20 @@ def cmd_load(a: argparse.Namespace) -> int:
         log.error("--source api lands in Phase B (api-mock service not built yet)")
         return 3
 
-    scenario = get_scenario(a.scenario)
     run_date = parse_run_date(a.run_date)
-    rng = random.Random(run_date.toordinal())
     tables = config.parse_tables(a.tables)
+
+    # --- full replace (bootstrap / migration): ignores --scenario entirely ---
+    if a.mode == "replace":
+        res = run_load(config.resolve_data_dir(a.data_dir), tables,
+                       mode="replace", refresh=a.refresh)
+        log.info("replace load %s: %s", res.load_id, res.rows_by_table)
+        if a.emit_load_id:
+            print(res.load_id)
+        return 0
+
+    scenario = get_scenario(a.scenario)
+    rng = random.Random(run_date.toordinal())
     explicit_tables = None if (a.tables or "all").lower() == "all" else tables
 
     # --- operational scenarios: act at the config layer, no batch ---
@@ -72,15 +82,6 @@ def cmd_load(a: argparse.Namespace) -> int:
         log.info("baseline: no batch emitted; last committed load_id = %s", lid)
         if a.emit_load_id:
             print(lid)
-        return 0
-
-    # --- full replace (bootstrap / migration) ---
-    if a.mode == "replace":
-        res = run_load(config.resolve_data_dir(a.data_dir), tables,
-                       mode="replace", refresh=a.refresh)
-        log.info("replace load %s: %s", res.load_id, res.rows_by_table)
-        if a.emit_load_id:
-            print(res.load_id)
         return 0
 
     # --- data scenario: build_batch -> scenario.fn -> write -> append load ---
