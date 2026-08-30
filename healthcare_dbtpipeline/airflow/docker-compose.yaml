@@ -76,6 +76,16 @@ x-airflow-common:
     _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
     # The following line can be used to set a custom config file, stored in the local config folder
     AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+    # --- ingest package (scripts/ingest) ---
+    # Without HEALTHCARE_DATA_DIR the package resolves the parquet dir relative to
+    # a repo root that does not exist in the container. INGEST_WORK_DIR / DLT_DATA_DIR
+    # point dlt's state + the delta-batch scratch at the writable named volume
+    # (/home/airflow and /opt/airflow are not writable by the compose UID).
+    # Snowflake creds still come from the mounted .dlt/secrets.toml.
+    HEALTHCARE_DATA_DIR: /opt/airflow/data/enrollment
+    HEALTHCARE_DBT_SCHEMA: DBT_SSITOULA
+    INGEST_WORK_DIR: /opt/airflow/ingest_work
+    DLT_DATA_DIR: /opt/airflow/ingest_work/dlt
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
@@ -89,6 +99,13 @@ x-airflow-common:
     - ../healthcare_dbt:/opt/airflow/dbt
     - /Users/sitalsitoula/.dbt/profiles.yml:/home/airflow/.dbt/profiles.yml:ro
     - /Users/sitalsitoula/rsa_key.p8:/Users/sitalsitoula/rsa_key.p8:ro
+    # ingest package: the code (PYTHONPATH'd by the DAG's ingest tasks), its dlt
+    # creds (.dlt/secrets.toml found via cwd=/opt/airflow), and the base parquet.
+    # All read-only; the writable scratch is the named volume below.
+    - ../scripts:/opt/airflow/ingest_src:ro
+    - ../.dlt:/opt/airflow/.dlt:ro
+    - ../../healthcare_sqlpipeline/data/enrollment:/opt/airflow/data/enrollment:ro
+    - ingest-work-volume:/opt/airflow/ingest_work
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on
@@ -343,3 +360,4 @@ services:
 
 volumes:
   postgres-db-volume:
+  ingest-work-volume:

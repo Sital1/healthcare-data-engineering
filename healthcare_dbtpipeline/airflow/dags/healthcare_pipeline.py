@@ -1,11 +1,14 @@
 """
 Healthcare enrollment ELT pipeline.
 
-    ingest_raw -> validate_raw -> dbt_staging -> test_staging -> dbt_core -> test_core
+    ingest_raw -> validate_raw -> source_freshness
+      -> dbt_staging -> test_staging -> dbt_core -> test_core
 
-ingest_raw / validate_raw are stubs -- dlt is not installed in any container env
-yet (see the "Mounts and Walls" note). The four dbt tasks are real: they call the
-dbt binary from its isolated venv, pointed at the bind-mounted project and profile.
+ingest_raw / validate_raw run the `ingest` package from its own venv
+(/home/airflow/ingest_venv, see airflow/Dockerfile); the four dbt tasks run dbt
+from /home/airflow/dbt_venv. Both packages are on read-only bind mounts.
+ingest_raw runs the `baseline` scenario for now -- it emits no batch and just
+surfaces the last committed load_id; Phase B turns the scenario into a DAG param.
 
 Test placement matters:
   - test_staging runs BEFORE dbt_core. The stg_* views are filtered to loads the
@@ -30,7 +33,6 @@ import pendulum
 
 from airflow import DAG
 from airflow.providers.standard.operators.bash import BashOperator
-from airflow.providers.standard.operators.python import PythonOperator
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +40,12 @@ log = logging.getLogger(__name__)
 DBT = "/home/airflow/dbt_venv/bin/dbt"
 # Bind-mounted from the host (see airflow/docker-compose.yaml volumes).
 DBT_DIRS = "--project-dir /opt/airflow/dbt --profiles-dir /home/airflow/.dbt"
+
+# The ingest package + its own venv (see airflow/Dockerfile, docker-compose.yaml).
+# cwd=/opt/airflow so dlt / snowflake_io find /opt/airflow/.dlt/secrets.toml.
+INGEST_PY = "/home/airflow/ingest_venv/bin/python"
+INGEST_ENV = "PYTHONPATH=/opt/airflow/ingest_src"
+INGEST_CWD = "/opt/airflow"
 
 
 def alert_on_failure(context: dict) -> None:
@@ -80,16 +88,6 @@ default_args = {
 }
 
 
-def _ingest_raw() -> None:
-    """Stub. Will run scripts/load_to_snowflake.py once dlt is available in a venv."""
-    print("STUB ingest_raw -- nothing loaded yet")
-
-
-def _validate_raw() -> None:
-    """Stub. Will check RAW table row counts before dbt runs."""
-    print("STUB validate_raw -- no checks yet")
-
-
 with DAG(
     dag_id="healthcare_pipeline",
     description="Healthcare enrollment ELT: ingest raw -> dbt staging -> core, tested per layer",
@@ -106,14 +104,42 @@ with DAG(
     tags=["healthcare", "dbt"],
 ) as dag:
 
-    ingest_raw = PythonOperator(
+    # Runs the ingest package's `baseline` scenario: no batch is emitted, it just
+    # prints the last committed load_id. --emit-load-id makes that the final
+    # stdout line; `| tail -n1` + pipefail guarantee it survives any library
+    # chatter, and BashOperator pushes that line to XCom for validate_raw.
+    ingest_raw = BashOperator(
         task_id="ingest_raw",
-        python_callable=_ingest_raw,
+        cwd=INGEST_CWD,
+        bash_command=(
+            "set -o pipefail; "
+            f"{INGEST_ENV} {INGEST_PY} -m ingest load "
+            "--mode append --scenario baseline --tables all "
+            "--run-date {{ ds }} --emit-load-id | tail -n1"
+        ),
     )
 
-    validate_raw = PythonOperator(
+    # Asserts the load_id from ingest_raw is committed and downstream-visible.
+    # No manifest exists for a baseline (no batch), so it logs a note and checks
+    # only _dlt_loads status + lexical ordering -- exits 0.
+    validate_raw = BashOperator(
         task_id="validate_raw",
-        python_callable=_validate_raw,
+        cwd=INGEST_CWD,
+        bash_command=(
+            f"{INGEST_ENV} {INGEST_PY} -m ingest validate "
+            '--load-id {{ ti.xcom_pull(task_ids="ingest_raw") }} --tables all'
+        ),
+    )
+
+    # Checks every RAW source table against sources.yml freshness (warn 12h /
+    # error 24h, keyed off the _dlt_load_id epoch). dbt exits non-zero when a
+    # source is past error_after, so this HARD-STOPS the pipeline on stale data
+    # -- no point transforming it. NOTE: a `baseline` DagRun adds no new load, so
+    # after ~24h with no real ingest this task will start failing; trigger a
+    # scenario / `replace` load, or append `|| true` here, to keep it green.
+    source_freshness = BashOperator(
+        task_id="source_freshness",
+        bash_command=f"{DBT} source freshness {DBT_DIRS}",
     )
 
     dbt_staging = BashOperator(
@@ -136,4 +162,12 @@ with DAG(
         bash_command=f"{DBT} test {DBT_DIRS} --select marts.core",
     )
 
-    ingest_raw >> validate_raw >> dbt_staging >> test_staging >> dbt_core >> test_core
+    (
+        ingest_raw
+        >> validate_raw
+        >> source_freshness
+        >> dbt_staging
+        >> test_staging
+        >> dbt_core
+        >> test_core
+    )

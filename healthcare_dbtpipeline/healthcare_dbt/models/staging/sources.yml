@@ -17,6 +17,10 @@ sources:
       - name: PCP_REFERENCE
       - name: PREMIUM_BILLING
       - name: _dlt_loads
+        # dlt bookkeeping table -- no _dlt_load_id column (its column is load_id),
+        # and it is not source data. `freshness: null` fully excludes it from
+        # `dbt source freshness` (a table-level `loaded_at_field: null` does NOT
+        # override the source-level expression in dbt 1.12).
         config:
-          loaded_at_field: null
+          freshness: null
 
