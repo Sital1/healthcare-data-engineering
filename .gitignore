@@ -50,3 +50,14 @@ venv/
 
 # Docker
 .dockerignore
+
+# Airflow runtime (regenerated in-container by airflow-init)
+healthcare_dbtpipeline/airflow/logs/
+healthcare_dbtpipeline/airflow/config/
+healthcare_dbtpipeline/airflow/plugins/
+
+# ingest package scratch: delta batches + per-load manifests
+.ingest_work/
+
+# stray dbt logs written when dbt runs from the repo root
+/logs/

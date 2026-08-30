@@ -59,7 +59,7 @@ MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd1_cols %}src.{{ c }}{% if not loop.la
 {% if is_incremental() %}
 UPDATE {{ this }} AS dm
 SET
-    valid_to        = src.raw_updated_at,
+    valid_to        = CAST(src.raw_updated_at AS TIMESTAMP_NTZ),
     system_valid_to = {{ run_ts }},
     dbt_updated_at  = {{ run_ts }}
 FROM {{ ref('stg_members') }} AS src
@@ -171,7 +171,7 @@ SELECT
     {{ scd2_hash_src }}         AS attr_hash,
     {{ scd1_hash_src }}         AS scd1_hash,
 
-    src.raw_updated_at          AS valid_from,
+    CAST(src.raw_updated_at AS TIMESTAMP_NTZ) AS valid_from,
     CAST(NULL AS TIMESTAMP_NTZ) AS valid_to,
     {{ run_ts }}                AS system_valid_from,
     CAST(NULL AS TIMESTAMP_NTZ) AS system_valid_to,
