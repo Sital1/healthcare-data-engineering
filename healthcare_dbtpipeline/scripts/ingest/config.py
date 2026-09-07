@@ -60,6 +60,18 @@ CONSUMER: dict[str, str] = {
 # every model that owns a bookmark (init_etl_control seeds exactly these 7)
 MODELS: list[str] = sorted(set(CONSUMER.values()))
 
+# where to look after a batch: (dbt model in DBT_SCHEMA, key column) per source
+# table -- used to log a ready-to-paste "SELECT ... WHERE key IN (...)".
+INSPECT_TARGET: dict[str, tuple[str, str]] = {
+    "members": ("dim_member", "member_id"),
+    "groups": ("dim_group", "group_id"),
+    "plans": ("dim_plan", "plan_id"),
+    "pcp_reference": ("dim_provider", "pcp_id"),
+    "enrollment": ("fact_enrollment", "enrollment_id"),
+    "premium_billing": ("fact_billing", "billing_id"),
+    "pcp_assignment": ("fact_pcp_assignment", "assignment_id"),
+}
+
 # SCD2-tracked columns on dim_member (models/marts/core/dim_member.sql) --
 # the late_arriving_record scenario mutates one of these to force a new version.
 SCD2_COLS_MEMBERS: list[str] = [

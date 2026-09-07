@@ -34,6 +34,27 @@ def _latest_committed_load_id() -> str | None:
     return rows[0]["M"] if rows and rows[0]["M"] else None
 
 
+def _batch_keys(frames) -> dict[str, list[str]]:
+    return {
+        t: sorted(df[config.BUSINESS_KEY[t]].astype(str).unique().tolist())
+        for t, df in frames.items()
+    }
+
+
+def _log_batch(scenario: str, mode: str, keys: dict[str, list[str]]) -> None:
+    """Log the run type and, per table, the business keys touched + a
+    ready-to-paste query so the rows are easy to inspect in Snowflake."""
+    log.info("RUN TYPE: scenario=%s mode=%s tables=%s", scenario, mode,
+             ",".join(keys) or "-")
+    for t, ids in keys.items():
+        tgt, kcol = config.INSPECT_TARGET.get(t, (t, config.BUSINESS_KEY[t]))
+        preview = ids if len(ids) <= 25 else ids[:12] + ["..."] + ids[-3:]
+        log.info("  %-16s %3d ids: %s", t, len(ids), ", ".join(preview))
+        in_list = ", ".join(f"'{i}'" for i in ids)
+        log.info("  QUERY  SELECT * FROM %s.%s.%s WHERE %s IN (%s);",
+                 config.HEALTHCARE_DB, config.DBT_SCHEMA, tgt, kcol, in_list)
+
+
 def cmd_load(a: argparse.Namespace) -> int:
     from .pipeline import run_load
 
@@ -100,10 +121,13 @@ def cmd_load(a: argparse.Namespace) -> int:
                   "--changed-rows)", scenario.name)
         return 1
 
+    keys = _batch_keys(frames)
     out_dir = config.work_dir() / "batch"
     write_batch(frames, config.resolve_data_dir(a.data_dir), out_dir)
-    res = run_load(out_dir, list(frames), mode="append")
+    res = run_load(out_dir, list(frames), mode="append",
+                   manifest_extra={"scenario": scenario.name, "keys": keys})
     log.info("scenario=%s load=%s rows=%s", scenario.name, res.load_id, res.rows_by_table)
+    _log_batch(scenario.name, "append", keys)
     if a.emit_load_id:
         print(res.load_id)
     return 0
@@ -125,7 +149,9 @@ def cmd_build_batch(a: argparse.Namespace) -> int:
                              n_changed=a.changed_rows))
     out = Path(a.out) if a.out else config.work_dir() / "batch"
     written = write_batch(frames, config.resolve_data_dir(a.data_dir), out)
+    keys = _batch_keys({t: frames[t] for t in written})
     log.info("wrote %s to %s", {t: len(frames[t]) for t in written}, out)
+    _log_batch(scenario.name, "build-batch (not loaded)", keys)
     return 0
 
 

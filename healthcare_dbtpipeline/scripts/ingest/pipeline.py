@@ -46,6 +46,7 @@ def run_load(
     tables: list[str],
     mode: str = "append",
     refresh: bool = False,
+    manifest_extra: dict | None = None,
 ) -> LoadResult:
     data_dir = Path(data_dir)
     if mode == "merge":
@@ -82,8 +83,9 @@ def run_load(
     manifest_dir = config.work_dir() / "loads"
     manifest_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifest_dir / f"{load_id}.json"
-    manifest_path.write_text(json.dumps(
-        {"load_id": load_id, "mode": mode, "tables": result.rows_by_table}, indent=2
-    ))
+    manifest = {"load_id": load_id, "mode": mode, "tables": result.rows_by_table}
+    if manifest_extra:
+        manifest.update(manifest_extra)          # e.g. scenario name, per-table keys
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str))
     result.manifest_path = str(manifest_path)
     return result

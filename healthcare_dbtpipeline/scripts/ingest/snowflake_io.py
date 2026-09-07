@@ -67,9 +67,18 @@ def _creds() -> dict[str, str]:
     }
 
 
+# All pipeline timestamps are stored as an absolute instant (TIMESTAMP_TZ);
+# this makes the ingest package's own output render in Central time. Override
+# with env SNOWFLAKE_TIMEZONE.
+SESSION_TZ = os.environ.get("SNOWFLAKE_TIMEZONE", "America/Chicago")
+
+
 @contextmanager
 def connect() -> Iterator[snowflake.connector.SnowflakeConnection]:
-    conn = snowflake.connector.connect(**{k: v for k, v in _creds().items() if v})
+    conn = snowflake.connector.connect(
+        session_parameters={"TIMEZONE": SESSION_TZ},
+        **{k: v for k, v in _creds().items() if v},
+    )
     try:
         yield conn
     finally:

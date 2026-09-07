@@ -41,7 +41,7 @@
     'accepting_new_patients'
 ] -%}
 
-{%- set run_ts = "TO_TIMESTAMP_NTZ('" ~ run_started_at.strftime('%Y-%m-%d %H:%M:%S') ~ "')" -%}
+{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
 
 {%- set scd2_hash_src -%}
 MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd2_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
@@ -53,26 +53,29 @@ MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd1_cols %}{{ c }}{% if not loop.last %
 
 
 {#- ---------- pre-hook A: close SCD2-changed rows ---------- -#}
+{#- {% raw %} around the guard: dbt must evaluate is_incremental() at
+    hook-exec time, not during {% set %} at parse (always False there, which
+    captured the hook empty so it never ran on a real incremental). -#}
 {%- set hook_close_scd2 -%}
-{% if is_incremental() %}
+{% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }} AS dm
 SET
     scd_valid_to   = {{ run_ts }},
     dbt_updated_at = {{ run_ts }}
-FROM {{ ref('stg_providers') }} AS src
+FROM {% raw %}{{ ref('stg_providers') }}{% endraw %} AS src
 WHERE dm.pcp_id = src.pcp_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
   AND dm.attr_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
         {% for c in scd2_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
       )))
-{% endif %}
+{% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
 {#- ---------- pre-hook B: SCD1 overwrite in place ---------- -#}
 {%- set hook_update_scd1 -%}
-{% if is_incremental() %}
+{% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }} AS dm
 SET
 {%- for c in scd1_cols %}
@@ -83,14 +86,14 @@ SET
       ))),
     src_load_id    = src.src_load_id,
     dbt_updated_at = {{ run_ts }}
-FROM {{ ref('stg_providers') }} AS src
+FROM {% raw %}{{ ref('stg_providers') }}{% endraw %} AS src
 WHERE dm.pcp_id = src.pcp_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
   AND dm.scd1_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
         {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
       )))
-{% endif %}
+{% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
@@ -173,7 +176,7 @@ resolved AS (
     SELECT
         *,
         CASE
-            WHEN is_first_version THEN TO_TIMESTAMP_NTZ('1900-01-01')
+            WHEN is_first_version THEN TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z')
             ELSE {{ run_ts }}
         END AS scd_valid_from,
         CASE
@@ -199,7 +202,7 @@ SELECT
     {{ scd1_hash_src }}         AS scd1_hash,
 
     scd_valid_from,
-    CAST(NULL AS TIMESTAMP_NTZ) AS scd_valid_to,
+    CAST(NULL AS TIMESTAMP_LTZ) AS scd_valid_to,
     valid_from_source,
     src_load_id,
     {{ run_ts }}                AS dbt_updated_at
@@ -209,7 +212,7 @@ FROM resolved
 {% else %}
 
 SELECT
-    {{ dbt_utils.generate_surrogate_key(['src.pcp_id', "TO_TIMESTAMP_NTZ('1900-01-01')", 'src.src_load_id']) }} AS provider_key,
+    {{ dbt_utils.generate_surrogate_key(['src.pcp_id', "TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z')", 'src.src_load_id']) }} AS provider_key,
     src.pcp_id,
 
     {%- for c in scd2_cols %}
@@ -222,8 +225,8 @@ SELECT
     {{ scd2_hash_src }}            AS attr_hash,
     {{ scd1_hash_src }}            AS scd1_hash,
 
-    TO_TIMESTAMP_NTZ('1900-01-01') AS scd_valid_from,
-    CAST(NULL AS TIMESTAMP_NTZ)    AS scd_valid_to,
+    TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z') AS scd_valid_from,
+    CAST(NULL AS TIMESTAMP_LTZ)    AS scd_valid_to,
     'sentinel'                     AS valid_from_source,
     src.src_load_id                AS src_load_id,
     {{ run_ts }}                   AS dbt_updated_at

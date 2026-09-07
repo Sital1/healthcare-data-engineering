@@ -25,7 +25,7 @@
     stale without this row itself changing."
 -#}
 
-{%- set run_ts = "TO_TIMESTAMP_NTZ('" ~ run_started_at.strftime('%Y-%m-%d %H:%M:%S') ~ "')" -%}
+{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
 
 {%- set watermark -%}
 COALESCE(

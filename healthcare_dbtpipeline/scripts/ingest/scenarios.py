@@ -68,12 +68,35 @@ def _invalid_status_code(frames: Frames, base: Frames, ctx: Ctx) -> Frames:
     return frames
 
 
+def _changed_records(frames: Frames, base: Frames, ctx: Ctx) -> Frames:
+    """Legit 'as of now' updates (updated_at = run_date, NOT backdated):
+      members     -> SCD2 contact change  -> a new dim_member version dated today
+      enrollments -> set termination_date -> fact_enrollment merge updates in place
+    """
+    now = pd.Timestamp(ctx.run_date) + pd.Timedelta(hours=12)   # noon UTC = same calendar day everywhere
+    if "members" in frames:
+        m = frames["members"].copy()
+        m["email"] = [f"updated.{i}@example.com" for i in range(len(m))]
+        m["phone"] = "555-0100-0001"
+        m["address_line1"] = ["Updated " + str(a) for a in m["address_line1"]]
+        m["city"] = "Newtown"
+        m["zip_code"] = "99001"
+        m["updated_at"] = now
+        frames["members"] = m
+    if "enrollment" in frames:
+        e = frames["enrollment"].copy()
+        e["termination_date"] = now
+        e["updated_at"] = now
+        frames["enrollment"] = e
+    return frames
+
+
 def _late_arriving_record(frames: Frames, base: Frames, ctx: Ctx) -> Frames:
     """Mutate an SCD2 attr on sampled members and backdate updated_at 30d, so
     dim_member closes the current version at (run_date-30d) and inserts a new
     version whose business time (valid_from) precedes its system time."""
     df = frames["members"].copy()
-    backdated = pd.Timestamp(ctx.run_date) - timedelta(days=30)
+    backdated = pd.Timestamp(ctx.run_date) - timedelta(days=30) + timedelta(hours=12)
     df["address_line1"] = ["Corrected " + str(a) for a in df["address_line1"]]
     df["city"] = "Rivertown"
     df["zip_code"] = "54321"
@@ -88,8 +111,16 @@ SCENARIOS: dict[str, Scenario] = {
         build_tables=[], fn=_identity,
     ),
     "new_rows": Scenario(
-        "new_rows", "data", "clean new members + enrollments (happy incremental path)",
-        build_tables=["members", "enrollment"], n_new_from="new_rows", fn=_identity,
+        "new_rows", "data",
+        "full new members: member + enrollment + 3mo billing + PCP assignment",
+        build_tables=["members", "enrollment", "premium_billing", "pcp_assignment"],
+        n_new_from="new_rows", fn=_identity,
+    ),
+    "changed_records": Scenario(
+        "changed_records", "data",
+        "legit updates to existing members (SCD2 contact) + enrollments (termination_date)",
+        build_tables=["members", "enrollment"], n_changed_from="changed_rows",
+        fn=_changed_records,
     ),
     "duplicate_records": Scenario(
         "duplicate_records", "data",

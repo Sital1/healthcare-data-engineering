@@ -4,7 +4,7 @@
         CREATE TABLE IF NOT EXISTS {{ target.schema }}.etl_control (
             model_name      VARCHAR PRIMARY KEY,
             last_load_id    VARCHAR,
-            last_run_at     TIMESTAMP,
+            last_run_at     TIMESTAMP_LTZ,
             rows_processed  INT
         )
     {% endset %}

@@ -33,6 +33,7 @@ import pendulum
 
 from airflow import DAG
 from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk import Param
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +89,30 @@ default_args = {
 }
 
 
+# Overridable at trigger time via the UI's "Trigger DAG w/ config" form or
+# `airflow dags trigger healthcare_pipeline -c '{"scenario": "..."}'`. Airflow
+# validates the supplied conf against these schemas before the run starts.
+# A plain scheduled run uses every default -> the baseline no-op.
+params = {
+    "scenario": Param(
+        "baseline", type="string",
+        enum=["baseline", "new_rows", "changed_records", "duplicate_records",
+              "invalid_status_code", "late_arriving_record", "missing_file"],
+        description="Phase 5 scenario the ingest step runs.",
+    ),
+    "mode": Param(
+        "append", type="string", enum=["append", "replace", "merge"],
+        description="dlt write disposition. 'replace' ignores --scenario.",
+    ),
+    "tables": Param("all", type="string",
+                    description="'all' or a csv subset, e.g. 'members,enrollment'."),
+    "new_rows": Param(20, type="integer", minimum=0),
+    "changed_rows": Param(5, type="integer", minimum=0),
+    "source": Param("parquet", type="string", enum=["parquet", "api"],
+                    description="'api' lands in Phase B (api-mock not built yet)."),
+}
+
+
 with DAG(
     dag_id="healthcare_pipeline",
     description="Healthcare enrollment ELT: ingest raw -> dbt staging -> core, tested per layer",
@@ -95,6 +120,7 @@ with DAG(
     start_date=pendulum.datetime(2026, 8, 27, tz="UTC"),
     catchup=False,
     default_args=default_args,
+    params=params,
     # DURATION SLA: no single DagRun may stay `running` longer than 30 min
     # (measured from actual run start, so upstream drift never eats the budget).
     # On breach the run is marked failed -> alert_on_failure fires. This is the
@@ -104,30 +130,36 @@ with DAG(
     tags=["healthcare", "dbt"],
 ) as dag:
 
-    # Runs the ingest package's `baseline` scenario: no batch is emitted, it just
-    # prints the last committed load_id. --emit-load-id makes that the final
-    # stdout line; `| tail -n1` + pipefail guarantee it survives any library
-    # chatter, and BashOperator pushes that line to XCom for validate_raw.
+    # Runs the ingest package with the scenario/mode/etc from the DAG params
+    # (all defaults -> the `baseline` no-op: emits no batch, prints the last
+    # committed load_id). --emit-load-id makes that the final stdout line;
+    # `| tail -n1` + pipefail keep it clean past any library chatter, and
+    # BashOperator pushes that line to XCom for validate_raw.
     ingest_raw = BashOperator(
         task_id="ingest_raw",
         cwd=INGEST_CWD,
         bash_command=(
             "set -o pipefail; "
             f"{INGEST_ENV} {INGEST_PY} -m ingest load "
-            "--mode append --scenario baseline --tables all "
+            "--mode {{ params.mode }} --scenario {{ params.scenario }} "
+            "--tables {{ params.tables }} --source {{ params.source }} "
+            "--new-rows {{ params.new_rows }} --changed-rows {{ params.changed_rows }} "
             "--run-date {{ ds }} --emit-load-id | tail -n1"
         ),
     )
 
     # Asserts the load_id from ingest_raw is committed and downstream-visible.
-    # No manifest exists for a baseline (no batch), so it logs a note and checks
-    # only _dlt_loads status + lexical ordering -- exits 0.
+    # --expect replace checks per-table counts vs. the base parquet; --expect
+    # batch checks vs. the manifest (or skips + logs a note for baseline, which
+    # writes none).
     validate_raw = BashOperator(
         task_id="validate_raw",
         cwd=INGEST_CWD,
         bash_command=(
             f"{INGEST_ENV} {INGEST_PY} -m ingest validate "
-            '--load-id {{ ti.xcom_pull(task_ids="ingest_raw") }} --tables all'
+            '--load-id {{ ti.xcom_pull(task_ids="ingest_raw") }} '
+            "--tables {{ params.tables }} "
+            '--expect {{ "replace" if params.mode == "replace" else "batch" }}'
         ),
     )
 

@@ -61,7 +61,7 @@
     'plan_type', 'hios_plan_id'
 ] -%}
 
-{%- set run_ts = "TO_TIMESTAMP_NTZ('" ~ run_started_at.strftime('%Y-%m-%d %H:%M:%S') ~ "')" -%}
+{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
 
 {%- set scd2_hash_src -%}
 MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd2_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
@@ -73,26 +73,29 @@ MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd1_cols %}{{ c }}{% if not loop.last %
 
 
 {#- ---------- pre-hook A: close SCD2-changed rows ---------- -#}
+{#- {% raw %} around the guard: dbt must evaluate is_incremental() at
+    hook-exec time, not during {% set %} at parse (always False there, which
+    captured the hook empty so it never ran on a real incremental). -#}
 {%- set hook_close_scd2 -%}
-{% if is_incremental() %}
+{% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }} AS dm
 SET
     scd_valid_to   = {{ run_ts }},
     dbt_updated_at = {{ run_ts }}
-FROM {{ ref('stg_plans') }} AS src
+FROM {% raw %}{{ ref('stg_plans') }}{% endraw %} AS src
 WHERE dm.plan_id = src.plan_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
   AND dm.attr_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
         {% for c in scd2_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
       )))
-{% endif %}
+{% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
 {#- ---------- pre-hook B: SCD1 overwrite in place ---------- -#}
 {%- set hook_update_scd1 -%}
-{% if is_incremental() %}
+{% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }} AS dm
 SET
 {%- for c in scd1_cols %}
@@ -103,14 +106,14 @@ SET
       ))),
     src_load_id    = src.src_load_id,
     dbt_updated_at = {{ run_ts }}
-FROM {{ ref('stg_plans') }} AS src
+FROM {% raw %}{{ ref('stg_plans') }}{% endraw %} AS src
 WHERE dm.plan_id = src.plan_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
   AND dm.scd1_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
         {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
       )))
-{% endif %}
+{% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
@@ -228,7 +231,7 @@ SELECT
     {{ scd1_hash_src }}         AS scd1_hash,
 
     scd_valid_from,
-    CAST(NULL AS TIMESTAMP_NTZ) AS scd_valid_to,
+    CAST(NULL AS TIMESTAMP_LTZ) AS scd_valid_to,
     valid_from_source,
     src_load_id,
     {{ run_ts }}                AS dbt_updated_at
@@ -252,7 +255,7 @@ SELECT
     {{ scd1_hash_src }}            AS scd1_hash,
 
     LEAST(src.effective_date, src.loaded_at) AS scd_valid_from,
-    CAST(NULL AS TIMESTAMP_NTZ)    AS scd_valid_to,
+    CAST(NULL AS TIMESTAMP_LTZ)    AS scd_valid_to,
     'effective_date'               AS valid_from_source,
     src.src_load_id                AS src_load_id,
     {{ run_ts }}                   AS dbt_updated_at
