@@ -61,3 +61,6 @@ healthcare_dbtpipeline/airflow/plugins/
 
 # stray dbt logs written when dbt runs from the repo root
 /logs/
+
+# dbt logs written inside the project dir
+healthcare_dbtpipeline/logs/
