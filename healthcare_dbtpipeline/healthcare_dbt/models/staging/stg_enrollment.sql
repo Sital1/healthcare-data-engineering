@@ -1,5 +1,5 @@
 {#-
-    stg_enrollment — cleansing + dedupe view over healthcare_raw.ENROLLMENT
+    stg_enrollment — cleansing + dedupe view over healthcare_raw.enrollment
 
     Same mechanism as the other staging views: a VIEW filtered to loads
     fact_enrollment has NOT yet consumed. No post-hook here -- fact_enrollment
@@ -31,7 +31,7 @@ WITH unprocessed AS (
     SELECT
         *,
         COUNT(*) OVER (PARTITION BY enrollment_id, _dlt_load_id) AS dup_count_in_load
-    FROM {{ source('healthcare_raw', 'ENROLLMENT') }}
+    FROM {{ source('healthcare_raw', 'enrollment') }}
     WHERE enrollment_id IS NOT NULL
 
       AND _dlt_load_id > {{ watermark }}
@@ -44,17 +44,25 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- updated_at, not created_at: created_at is fixed at the transaction's
+        -- original entry and doesn't move on a retroactive correction, so it
+        -- can't break ties between two versions of the same enrollment.
+        -- Postgres has no QUALIFY, hence the extra CTE.
+        ROW_NUMBER() OVER (
+            PARTITION BY enrollment_id
+            ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- updated_at, not created_at: created_at is fixed at the transaction's
-    -- original entry and doesn't move on a retroactive correction, so it
-    -- can't break ties between two versions of the same enrollment.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY enrollment_id
-        ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -66,35 +74,31 @@ cleansed AS (
         plan_id,
         TRIM(group_id)                                                     AS group_id,
         TRIM(coverage_type)                                                AS coverage_type,
-        DATE(effective_date)                                               AS effective_date,
+        effective_date::date                                               AS effective_date,
 
-        -- ENROLLMENT's date columns arrive as genuine TIMESTAMP_TZ (dlt
-        -- inferred the type correctly here, unlike GROUPS/PLANS.
-        -- termination_date, which arrives as a string with NaT-as-literal
-        -- artifacts). No NULLIF/TRY_TO_DATE needed -- a real timestamp
-        -- column already has real nulls, and TRY_CAST from TIMESTAMP_TZ to
-        -- DATE isn't even allowed, which is what surfaced this distinction.
-        DATE(termination_date)                                             AS termination_date,
+        -- ENROLLMENT's date columns arrive as genuine timestamps, so a plain
+        -- ::date cast is correct -- real nulls, no 'NaT' string artifacts to
+        -- strip (see stg_groups for that history).
+        termination_date::date                                             AS termination_date,
 
         -- Provenance, not a bitemporal interval: when this transaction was
         -- actually entered, distinct from effective_date/termination_date
         -- (when coverage actually started/ended in the real world). A
         -- retroactive termination is exactly transaction_date landing well
         -- after termination_date.
-        DATE(transaction_date)                                             AS transaction_date,
+        transaction_date::date                                             AS transaction_date,
 
         is_retro_enrollment,
         is_cobra,
 
-        -- All real DATE/TIMESTAMP columns now that RAW is loaded via the
-        -- ingest package's Arrow path. Previously these three landed as TEXT
+        -- All real date/timestamp columns now that RAW is loaded via the
+        -- ingest package's Arrow path. Previously these three landed as text
         -- with 'NaT' string literals for the ~94% null rows (dlt inferred
-        -- them from the old to_dict("records") path), which needed a
-        -- TRY_TO_DATE(NULLIF(..)) guard.
-        DATE(cobra_start_date)                                             AS cobra_start_date,
-        DATE(cobra_end_date)                                               AS cobra_end_date,
+        -- them from the old to_dict("records") path).
+        cobra_start_date::date                                             AS cobra_start_date,
+        cobra_end_date::date                                               AS cobra_end_date,
         dual_eligible,
-        DATE(aging_out_term_date)                                          AS aging_out_term_date,
+        aging_out_term_date::date                                          AS aging_out_term_date,
         TRIM(subscriber_relationship)                                      AS subscriber_relationship,
 
         CASE TRIM(subscriber_relationship)
@@ -112,7 +116,6 @@ cleansed AS (
         created_at                                                         AS raw_created_at,
         updated_at                                                         AS raw_updated_at,
 
-        dup_count_in_load,
         _dlt_load_id                                                       AS src_load_id,
         {{ dlt_load_timestamp() }}                                         AS loaded_at
 
@@ -120,12 +123,15 @@ cleansed AS (
 
 )
 
+-- Joined back to `deduped` for dup_count_in_load rather than carrying it
+-- through `cleansed` and dropping it again: Postgres has no
+-- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
 SELECT
-    c.* EXCLUDE (dup_count_in_load),
+    c.*,
 
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.member_id IS NULL                      THEN 'missing_member_id' END,
                 CASE WHEN c.plan_id IS NULL                        THEN 'missing_plan_id' END,
                 CASE WHEN c.group_id IS NULL                       THEN 'missing_group_id' END,
@@ -134,8 +140,8 @@ SELECT
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date    THEN 'termination_before_effective' END,
                 CASE WHEN c.member_id LIKE 'MBR_ORPHAN%'           THEN 'orphan_member_id' END,
-                CASE WHEN c.dup_count_in_load > 1                  THEN 'duplicate_enrollment_id_in_load' END
-            ),
+                CASE WHEN d.dup_count_in_load > 1                  THEN 'duplicate_enrollment_id_in_load' END
+            ]::text[],
             ', '
         ),
         ''
@@ -156,10 +162,11 @@ SELECT
         WHEN c.member_id IS NULL                                    THEN FALSE
         WHEN c.plan_id IS NULL                                      THEN FALSE
         WHEN c.group_id IS NULL                                     THEN FALSE
-        WHEN c.effective_date IS NULL                                THEN FALSE
+        WHEN c.effective_date IS NULL                               THEN FALSE
         WHEN c.termination_date IS NOT NULL
-             AND c.termination_date < c.effective_date               THEN FALSE
+             AND c.termination_date < c.effective_date              THEN FALSE
         ELSE TRUE
     END                                                                   AS is_valid
 
 FROM cleansed c
+JOIN deduped d ON d.enrollment_id = c.enrollment_id

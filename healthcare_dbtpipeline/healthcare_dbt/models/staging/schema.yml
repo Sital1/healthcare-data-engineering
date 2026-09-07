@@ -226,7 +226,7 @@ models:
             severity: warn
       - dbt_utils.expression_is_true:
           arguments:
-            expression: "REGEXP_LIKE(npi, '^[0-9]+$')"
+            expression: "npi ~ '^[0-9]+$'"
           config:
             where: "npi IS NOT NULL"
             severity: warn

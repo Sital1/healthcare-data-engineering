@@ -1,5 +1,5 @@
 {#-
-    stg_billing — cleansing + dedupe view over healthcare_raw.PREMIUM_BILLING
+    stg_billing — cleansing + dedupe view over healthcare_raw.premium_billing
 
     Same mechanism as the other staging views: a VIEW filtered to loads
     fact_billing has NOT yet consumed. No post-hook here -- fact_billing owns
@@ -9,7 +9,7 @@
     No orphan-reference test case here (member_id always traces back to a
     valid enrollment record in the generator) -- the intentional DQ case is
     ~100 exact duplicate billing_id rows, which dup_count_in_load and the
-    dedup QUALIFY already handle generically, same as every other staging
+    row_num dedupe already handle generically, same as every other staging
     view.
 -#}
 
@@ -28,7 +28,7 @@ WITH unprocessed AS (
     SELECT
         *,
         COUNT(*) OVER (PARTITION BY billing_id, _dlt_load_id) AS dup_count_in_load
-    FROM {{ source('healthcare_raw', 'PREMIUM_BILLING') }}
+    FROM {{ source('healthcare_raw', 'premium_billing') }}
     WHERE billing_id IS NOT NULL
 
       AND _dlt_load_id > {{ watermark }}
@@ -41,16 +41,24 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- No updated_at here either -- created_at (the billing period month)
+        -- is the best tiebreak available. Postgres has no QUALIFY, hence the
+        -- extra CTE.
+        ROW_NUMBER() OVER (
+            PARTITION BY billing_id
+            ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- No updated_at here either -- created_at (the billing period month) is
-    -- the best tiebreak available.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY billing_id
-        ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -60,28 +68,24 @@ cleansed AS (
         billing_id,
         TRIM(enrollment_id)                                                AS enrollment_id,
         TRIM(member_id)                                                    AS member_id,
-        DATE(billing_period_start)                                         AS billing_period_start,
-        DATE(billing_period_end)                                           AS billing_period_end,
+        billing_period_start::date                                         AS billing_period_start,
+        billing_period_end::date                                           AS billing_period_end,
 
         -- All three arrive already numeric (dlt infers them from Parquet's
-        -- native float64) -- TRY_TO_NUMBER was guarding against a bad string
-        -- value that can't actually occur here. Snowflake's TRY_CAST
-        -- specifically can't convert FLOAT to a fixed-point NUMBER at all
-        -- (this is what actually errored), not just for bad values -- pass
-        -- through as-is.
+        -- native float64), so there is no bad-string case to guard against.
+        -- Pass through as-is.
         premium_amount,
         employer_contribution,
         employee_contribution,
 
         TRIM(payment_status)                                               AS payment_status,
 
-        -- PREMIUM_BILLING's date columns arrive as genuine TIMESTAMP_TZ
-        -- (correctly inferred by dlt) -- no NULLIF/TRY_TO_DATE needed, same
-        -- as stg_enrollment. Plain DATE() is correct here.
-        DATE(payment_date)                                                 AS payment_date,
+        -- PREMIUM_BILLING's date columns arrive as genuine timestamps
+        -- (correctly inferred by dlt) -- a plain ::date cast is correct here,
+        -- same as stg_enrollment.
+        payment_date::date                                                 AS payment_date,
         TRIM(invoice_number)                                               AS invoice_number,
 
-        dup_count_in_load,
         _dlt_load_id                                                       AS src_load_id,
         {{ dlt_load_timestamp() }}                                         AS loaded_at
 
@@ -89,12 +93,15 @@ cleansed AS (
 
 )
 
+-- Joined back to `deduped` for dup_count_in_load rather than carrying it
+-- through `cleansed` and dropping it again: Postgres has no
+-- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
 SELECT
-    c.* EXCLUDE (dup_count_in_load),
+    c.*,
 
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.enrollment_id IS NULL                    THEN 'missing_enrollment_id' END,
                 CASE WHEN c.member_id IS NULL                        THEN 'missing_member_id' END,
                 CASE WHEN c.billing_period_start IS NULL             THEN 'missing_period_start' END,
@@ -111,8 +118,8 @@ SELECT
                       AND c.billing_period_start IS NOT NULL
                       AND c.billing_period_end < c.billing_period_start
                                                                       THEN 'invalid_billing_period' END,
-                CASE WHEN c.dup_count_in_load > 1                    THEN 'duplicate_billing_id_in_load' END
-            ),
+                CASE WHEN d.dup_count_in_load > 1                    THEN 'duplicate_billing_id_in_load' END
+            ]::text[],
             ', '
         ),
         ''
@@ -139,3 +146,4 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
+JOIN deduped d ON d.billing_id = c.billing_id

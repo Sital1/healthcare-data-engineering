@@ -1,5 +1,5 @@
 {#-
-    stg_pcp_assignment — cleansing + dedupe view over healthcare_raw.PCP_ASSIGNMENT
+    stg_pcp_assignment — cleansing + dedupe view over healthcare_raw.pcp_assignment
 
     Same mechanism as the other staging views: a VIEW filtered to loads
     fact_pcp_assignment has NOT yet consumed. No post-hook here --
@@ -34,7 +34,7 @@ WITH unprocessed AS (
     SELECT
         *,
         COUNT(*) OVER (PARTITION BY assignment_id, _dlt_load_id) AS dup_count_in_load
-    FROM {{ source('healthcare_raw', 'PCP_ASSIGNMENT') }}
+    FROM {{ source('healthcare_raw', 'pcp_assignment') }}
     WHERE assignment_id IS NOT NULL
 
       AND _dlt_load_id > {{ watermark }}
@@ -47,16 +47,24 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- No updated_at here either -- created_at is the best tiebreak
+        -- available, same situation as GROUPS. Postgres has no QUALIFY,
+        -- hence the extra CTE.
+        ROW_NUMBER() OVER (
+            PARTITION BY assignment_id
+            ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- No updated_at here either -- created_at is the best tiebreak available,
-    -- same situation as GROUPS.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY assignment_id
-        ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -67,17 +75,16 @@ cleansed AS (
         TRIM(member_id)                                                   AS member_id,
         TRIM(enrollment_id)                                               AS enrollment_id,
         TRIM(pcp_id)                                                      AS pcp_id,
-        DATE(effective_date)                                              AS effective_date,
+        effective_date::date                                              AS effective_date,
 
-        -- PCP_ASSIGNMENT's date columns arrive as genuine TIMESTAMP_TZ
-        -- (correctly inferred by dlt) -- no NULLIF/TRY_TO_DATE needed, same
-        -- as stg_enrollment/stg_billing. Plain DATE() is correct here.
-        DATE(termination_date)                                            AS termination_date,
+        -- PCP_ASSIGNMENT's date columns arrive as genuine timestamps
+        -- (correctly inferred by dlt) -- a plain ::date cast is correct here,
+        -- same as stg_enrollment/stg_billing.
+        termination_date::date                                            AS termination_date,
         TRIM(assignment_source)                                           AS assignment_source,
         is_active,
 
         created_at                                                        AS raw_created_at,
-        dup_count_in_load,
         _dlt_load_id                                                      AS src_load_id,
         {{ dlt_load_timestamp() }}                                        AS loaded_at
 
@@ -85,12 +92,16 @@ cleansed AS (
 
 )
 
+-- No join back to `deduped` here, unlike the other staging views: this one
+-- never had a duplicate_assignment_id_in_load flag in dq_issues, so
+-- dup_count_in_load is computed in `unprocessed` for symmetry and simply
+-- never read. Add the flag and the join together if it is ever wanted.
 SELECT
-    c.* EXCLUDE (dup_count_in_load),
+    c.*,
 
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.member_id IS NULL                     THEN 'missing_member_id' END,
                 CASE WHEN c.pcp_id IS NULL                        THEN 'missing_pcp_id' END,
                 CASE WHEN c.effective_date IS NULL                THEN 'missing_effective_date' END,
@@ -98,7 +109,7 @@ SELECT
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date   THEN 'termination_before_effective' END,
                 CASE WHEN c.pcp_id LIKE 'PCP_INVALID%'            THEN 'orphan_pcp_id' END
-            ),
+            ]::text[],
             ', '
         ),
         ''
@@ -116,9 +127,9 @@ SELECT
     CASE
         WHEN c.member_id IS NULL                                    THEN FALSE
         WHEN c.pcp_id IS NULL                                       THEN FALSE
-        WHEN c.effective_date IS NULL                                THEN FALSE
+        WHEN c.effective_date IS NULL                               THEN FALSE
         WHEN c.termination_date IS NOT NULL
-             AND c.termination_date < c.effective_date               THEN FALSE
+             AND c.termination_date < c.effective_date              THEN FALSE
         ELSE TRUE
     END                                                                   AS is_valid
 

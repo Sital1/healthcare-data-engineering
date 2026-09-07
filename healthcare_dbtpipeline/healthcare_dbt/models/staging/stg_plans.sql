@@ -1,5 +1,5 @@
 {#-
-    stg_plans — cleansing + dedupe view over healthcare_raw.PLANS
+    stg_plans — cleansing + dedupe view over healthcare_raw.plans
 
     Same mechanism as stg_groups/stg_members: a VIEW filtered to loads
     dim_plan has NOT yet consumed. No post-hook here -- dim_plan owns the
@@ -33,12 +33,12 @@ WITH unprocessed AS (
         -- Visibility into same-load identity collisions, computed BEFORE
         -- dedup collapses them.
         COUNT(*) OVER (PARTITION BY plan_id, _dlt_load_id) AS dup_count_in_load
-    FROM {{ source('healthcare_raw', 'PLANS') }}
+    FROM {{ source('healthcare_raw', 'plans') }}
     WHERE plan_id IS NOT NULL
 
-      -- Filter on the RAW column, not a derived expression -- Snowflake can
-      -- prune on _dlt_load_id's own micro-partition metadata, not on a
-      -- function applied to it.
+      -- Filter on the RAW column, not a derived expression -- a predicate on
+      -- the bare column can use an ordinary index on _dlt_load_id, where a
+      -- function applied to it would need an expression index.
       AND _dlt_load_id > {{ watermark }}
 
       -- Only loads dlt finished writing.
@@ -50,16 +50,24 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- No created_at/updated_at to break ties with at all -- _dlt_id is
+        -- the only deterministic tiebreak available. Postgres has no QUALIFY,
+        -- hence the extra CTE.
+        ROW_NUMBER() OVER (
+            PARTITION BY plan_id
+            ORDER BY _dlt_load_id DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- No created_at/updated_at to break ties with at all -- _dlt_id is the
-    -- only deterministic tiebreak available.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY plan_id
-        ORDER BY _dlt_load_id DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -73,13 +81,9 @@ cleansed AS (
         TRIM(network_id)                                                  AS network_id,
         TRIM(formulary_id)                                                AS formulary_id,
 
-        -- TRY_TO_NUMBER over a bare pass-through: a bad source value becomes
-        -- a detectable NULL here instead of a runtime cast failure downstream.
         -- All six arrive already numeric (dlt infers them from Parquet's
-        -- native float64) -- TRY_TO_NUMBER was guarding against a bad string
-        -- value that can't actually occur here, and Snowflake's TRY_CAST
-        -- can't reliably narrow an already-FLOAT column to TRY_TO_NUMBER's
-        -- default NUMBER(38,0) anyway. Pass through as-is.
+        -- native float64), so there is no bad-string case to guard against.
+        -- Pass through as-is.
         individual_deductible,
         family_deductible,
         individual_oop_max,
@@ -87,16 +91,15 @@ cleansed AS (
         pcp_copay,
         specialist_copay,
 
-        DATE(effective_date)                                              AS effective_date,
+        effective_date::date                                              AS effective_date,
 
         -- Real DATE column now (ingest Arrow path) -- see stg_groups for the
         -- old NaT-as-string history.
-        DATE(termination_date)                                           AS termination_date,
+        termination_date::date                                            AS termination_date,
         TRIM(rx_bin)                                                      AS rx_bin,
         TRIM(rx_pcn)                                                      AS rx_pcn,
         TRIM(hios_plan_id)                                                AS hios_plan_id,
 
-        dup_count_in_load,
         _dlt_load_id                                                      AS src_load_id,
         {{ dlt_load_timestamp() }}                                        AS loaded_at
 
@@ -104,12 +107,15 @@ cleansed AS (
 
 )
 
+-- Joined back to `deduped` for dup_count_in_load rather than carrying it
+-- through `cleansed` and dropping it again: Postgres has no
+-- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
 SELECT
-    c.* EXCLUDE (dup_count_in_load),
+    c.*,
 
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.plan_name IS NULL                        THEN 'missing_plan_name' END,
                 CASE WHEN c.plan_type IS NULL                        THEN 'missing_plan_type' END,
                 CASE WHEN c.individual_deductible IS NOT NULL
@@ -132,8 +138,8 @@ SELECT
                       AND c.effective_date > CURRENT_DATE            THEN 'future_effective_date' END,
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date       THEN 'termination_before_effective' END,
-                CASE WHEN c.dup_count_in_load > 1                     THEN 'duplicate_plan_id_in_load' END
-            ),
+                CASE WHEN d.dup_count_in_load > 1                     THEN 'duplicate_plan_id_in_load' END
+            ]::text[],
             ', '
         ),
         ''
@@ -156,3 +162,4 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
+JOIN deduped d ON d.plan_id = c.plan_id

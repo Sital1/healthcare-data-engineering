@@ -1,5 +1,5 @@
 {#-
-    stg_members — cleansing + dedupe view over healthcare_raw.MEMBERS
+    stg_members — cleansing + dedupe view over healthcare_raw.members
 
     Materialized as a VIEW and filtered to the loads that dim_member has NOT
     yet consumed. There is no post-hook here: a view has no batch of its own
@@ -38,14 +38,14 @@ COALESCE(
 WITH unprocessed AS (
 
     SELECT *
-    FROM {{ source('healthcare_raw', 'MEMBERS') }}
+    FROM {{ source('healthcare_raw', 'members') }}
     WHERE member_id IS NOT NULL
       AND subscriber_id IS NOT NULL
 
-      -- Filter on the RAW column, not on dlt_load_timestamp(). Snowflake keeps
-      -- min/max metadata per micro-partition on _dlt_load_id itself and cannot
-      -- prune on a function applied to it. This predicate is the entire reason
-      -- the model stays cheap as raw grows.
+      -- Filter on the RAW column, not on dlt_load_timestamp(). A predicate on
+      -- the bare column can use an ordinary index on _dlt_load_id; wrapping it
+      -- in a function would need a matching expression index instead. This
+      -- predicate is the entire reason the model stays cheap as raw grows.
       -- dlt load IDs are fixed-width epoch-second strings, so lexical order
       -- matches chronological order.
       AND _dlt_load_id > {{ watermark }}
@@ -60,17 +60,28 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- created_at does NOT change when a record is updated, so it cannot
+        -- break ties between two versions of a member inside one load.
+        -- updated_at can. _dlt_id is the final tiebreak so the result is
+        -- deterministic on a rerun.
+        --
+        -- Postgres has no QUALIFY, so the window function lands in its own
+        -- CTE and the next one filters on it.
+        ROW_NUMBER() OVER (
+            PARTITION BY member_id
+            ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- created_at does NOT change when a record is updated, so it cannot break
-    -- ties between two versions of a member inside one load. updated_at can.
-    -- _dlt_id is the final tiebreak so the result is deterministic on a rerun.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY member_id
-        ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -83,21 +94,23 @@ cleansed AS (
         -- NULL, not '000000000': a shared sentinel collides every bad-SSN
         -- member into one identity for any downstream matching logic.
         CASE
-            WHEN ssn IS NULL                                              THEN NULL
-            WHEN LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9                 THEN NULL
-            WHEN NOT REGEXP_LIKE(TRIM(REPLACE(ssn, '-', '')), '^[0-9]+$') THEN NULL
+            WHEN ssn IS NULL                                   THEN NULL
+            WHEN LENGTH(TRIM(REPLACE(ssn, '-', ''))) <> 9      THEN NULL
+            WHEN TRIM(REPLACE(ssn, '-', '')) !~ '^[0-9]+$'     THEN NULL
             ELSE TRIM(REPLACE(ssn, '-', ''))
         END                                                               AS ssn,
 
         TRIM(first_name)                                                  AS first_name,
         TRIM(last_name)                                                   AS last_name,
         TRIM(middle_name)                                                 AS middle_name,
-        DATE(date_of_birth)                                               AS date_of_birth,
+        date_of_birth::date                                               AS date_of_birth,
 
-        -- DATEDIFF('year', ...) counts calendar-year boundaries crossed, not
-        -- completed years, so it overstates age for anyone who has not had
-        -- their birthday yet this year. Month arithmetic is correct.
-        FLOOR(DATEDIFF('month', DATE(date_of_birth), CURRENT_DATE) / 12)   AS age,
+        -- AGE() returns an interval of completed years/months/days, so its
+        -- year component is completed years. Extracting the year from a plain
+        -- date subtraction, or counting calendar-year boundaries crossed,
+        -- would overstate age for anyone who has not had their birthday yet
+        -- this year.
+        EXTRACT(YEAR FROM AGE(CURRENT_DATE, date_of_birth::date))::int     AS age,
 
         CASE UPPER(TRIM(gender))
             WHEN 'M' THEN 'Male'
@@ -142,11 +155,12 @@ cleansed AS (
 SELECT
     c.*,
 
-    -- ARRAY_CONSTRUCT_COMPACT drops the NULLs from non-matching CASEs, so
-    -- there is no trailing-separator cleanup to get wrong.
+    -- array_to_string skips NULL elements, so the non-matching CASEs drop out
+    -- on their own and there is no trailing-separator cleanup to get wrong.
+    -- (Snowflake needed ARRAY_CONSTRUCT_COMPACT for the same effect.)
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.date_of_birth IS NULL                THEN 'missing_dob'      END,
                 CASE WHEN c.date_of_birth > CURRENT_DATE         THEN 'future_dob'       END,
                 CASE WHEN c.date_of_birth < DATE '1900-01-01'    THEN 'implausible_dob'  END,
@@ -156,9 +170,9 @@ SELECT
                 CASE WHEN c.state IS NOT NULL
                       AND c.state NOT IN ({{ state_list }})      THEN 'invalid_state'    END,
                 CASE WHEN c.zip_code IS NOT NULL
-                      AND NOT REGEXP_LIKE(c.zip_code, '^[0-9]{5}(-?[0-9]{4})?$')
+                      AND c.zip_code !~ '^[0-9]{5}(-?[0-9]{4})?$'
                                                                  THEN 'invalid_zip'      END
-            ),
+            ]::text[],
             ', '
         ),
         ''

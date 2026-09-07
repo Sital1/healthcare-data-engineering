@@ -1,5 +1,5 @@
 {#-
-    stg_groups — cleansing + dedupe view over healthcare_raw.GROUPS
+    stg_groups — cleansing + dedupe view over healthcare_raw.groups
 
     Same mechanism as stg_members: a VIEW filtered to loads dim_group has NOT
     yet consumed. No post-hook here -- dim_group owns the bookmark
@@ -48,12 +48,13 @@ WITH unprocessed AS (
         -- the source key isn't unique for that load -- surface it, don't
         -- silently resolve it.
         COUNT(*) OVER (PARTITION BY group_id, _dlt_load_id) AS dup_count_in_load
-    FROM {{ source('healthcare_raw', 'GROUPS') }}
+    FROM {{ source('healthcare_raw', 'groups') }}
     WHERE group_id IS NOT NULL
 
-      -- Filter on the RAW column, not a derived expression -- Snowflake can
-      -- prune on _dlt_load_id's own micro-partition metadata, not on a
-      -- function applied to it. This is what keeps the view cheap as raw grows.
+      -- Filter on the RAW column, not a derived expression -- a predicate on
+      -- the bare column can use an ordinary index on _dlt_load_id, where a
+      -- function applied to it would need a matching expression index. This
+      -- is what keeps the view cheap as raw grows.
       AND _dlt_load_id > {{ watermark }}
 
       -- Only loads dlt finished writing. Without this, a run landing mid-load
@@ -66,17 +67,25 @@ WITH unprocessed AS (
 
 ),
 
+ranked AS (
+
+    SELECT
+        *,
+        -- GROUPS has no updated_at, so created_at is the best tiebreak
+        -- available. No name-based tiebreak: which row survives a same-load
+        -- collision is arbitrary-but-deterministic; dup_count_in_load flags
+        -- that it happened. Postgres has no QUALIFY, hence the extra CTE.
+        ROW_NUMBER() OVER (
+            PARTITION BY group_id
+            ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
+        ) AS row_num
+    FROM unprocessed
+
+),
+
 deduped AS (
 
-    SELECT *
-    FROM unprocessed
-    -- GROUPS has no updated_at, so created_at is the best tiebreak available.
-    -- No name-based tiebreak: which row survives a same-load collision is
-    -- arbitrary-but-deterministic; dup_count_in_load flags that it happened.
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY group_id
-        ORDER BY _dlt_load_id DESC, created_at DESC, _dlt_id DESC
-    ) = 1
+    SELECT * FROM ranked WHERE row_num = 1
 
 ),
 
@@ -86,22 +95,20 @@ cleansed AS (
         group_id,
         TRIM(group_name)                                                  AS group_name,
         TRIM(group_type)                                                  AS group_type,
-        TRIM(sic_code)                                                     AS sic_code,
-        UPPER(TRIM(state))                                                 AS state,
-        DATE(effective_date)                                              AS effective_date,
+        TRIM(sic_code)                                                    AS sic_code,
+        UPPER(TRIM(state))                                                AS state,
+        effective_date::date                                              AS effective_date,
 
         -- Real DATE column with real nulls now that RAW is loaded via the
         -- ingest package's Arrow path (scripts/ingest/sources.py). The old
         -- parquet -> to_dict("records") -> dlt path serialized pandas NaT as
         -- the literal string 'NaT', which forced a TRY_TO_DATE(NULLIF(..))
         -- guard here.
-        DATE(termination_date)                                          AS termination_date,
+        termination_date::date                                            AS termination_date,
 
         -- total_employees arrives already numeric (dlt infers it from
-        -- Parquet's native int64) -- TRY_TO_NUMBER was guarding against a
-        -- bad string value that can't actually occur here, and Snowflake's
-        -- TRY_CAST can't reliably narrow an already-numeric type to
-        -- TRY_TO_NUMBER's default NUMBER(38,0) anyway. Pass through as-is.
+        -- Parquet's native int64), so there is no bad-string case to guard
+        -- against. Pass through as-is.
         total_employees,
 
         TRIM(broker_id)                                                   AS broker_id,
@@ -112,7 +119,7 @@ cleansed AS (
         -- pending again, so don't expect same-day accuracy the day a group
         -- actually terminates with no new load to trigger a re-read.
         CASE
-            WHEN termination_date IS NULL        THEN TRUE
+            WHEN termination_date IS NULL         THEN TRUE
             WHEN termination_date > CURRENT_DATE  THEN TRUE
             ELSE FALSE
         END                                                               AS is_active,
@@ -122,7 +129,6 @@ cleansed AS (
         -- treat it as "when this record was last touched."
         created_at                                                        AS raw_created_at,
 
-        dup_count_in_load,
         _dlt_load_id                                                      AS src_load_id,
         {{ dlt_load_timestamp() }}                                        AS loaded_at
 
@@ -130,12 +136,19 @@ cleansed AS (
 
 )
 
+-- dup_count_in_load is deliberately NOT carried through `cleansed` and then
+-- dropped again: Postgres has no `SELECT * EXCLUDE (col)`, and spelling out
+-- the whole column list here just to omit one flag invites a silent typo.
+-- Joining back to `deduped` (one surviving row per group_id) keeps the
+-- output column set exactly what `c.*` says it is.
 SELECT
-    c.* EXCLUDE (dup_count_in_load),
+    c.*,
 
+    -- array_to_string skips NULL elements, so non-matching CASEs drop out on
+    -- their own -- the Postgres equivalent of ARRAY_CONSTRUCT_COMPACT.
     NULLIF(
-        ARRAY_TO_STRING(
-            ARRAY_CONSTRUCT_COMPACT(
+        array_to_string(
+            ARRAY[
                 CASE WHEN c.group_name IS NULL                   THEN 'missing_group_name' END,
                 CASE WHEN c.group_type IS NULL                   THEN 'missing_group_type' END,
                 CASE WHEN c.sic_code IS NULL                     THEN 'missing_sic_code'   END,
@@ -153,8 +166,8 @@ SELECT
                       AND c.effective_date > CURRENT_DATE         THEN 'future_effective_date' END,
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date   THEN 'termination_before_effective' END,
-                CASE WHEN c.dup_count_in_load > 1                 THEN 'duplicate_group_id_in_load' END
-            ),
+                CASE WHEN d.dup_count_in_load > 1                 THEN 'duplicate_group_id_in_load' END
+            ]::text[],
             ', '
         ),
         ''
@@ -181,3 +194,4 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
+JOIN deduped d ON d.group_id = c.group_id
