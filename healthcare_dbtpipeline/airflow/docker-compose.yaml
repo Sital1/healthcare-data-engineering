@@ -81,24 +81,38 @@ x-airflow-common:
     # a repo root that does not exist in the container. INGEST_WORK_DIR / DLT_DATA_DIR
     # point dlt's state + the delta-batch scratch at the writable named volume
     # (/home/airflow and /opt/airflow are not writable by the compose UID).
-    # Snowflake creds still come from the mounted .dlt/secrets.toml.
     HEALTHCARE_DATA_DIR: /opt/airflow/data/enrollment
-    HEALTHCARE_DBT_SCHEMA: DBT_SSITOULA
+    HEALTHCARE_DBT_SCHEMA: dbt_ssitoula
     INGEST_WORK_DIR: /opt/airflow/ingest_work
     DLT_DATA_DIR: /opt/airflow/ingest_work/dlt
+
+    # --- warehouse connection ---
+    # Containers reach the warehouse on the compose network as warehouse:5432;
+    # the host reaches the SAME database on localhost:5433 (see the port
+    # mapping below). These env vars are what let one shared ~/.dbt/profiles.yml
+    # serve both -- the profile reads HEALTHCARE_PG_HOST/PORT rather than
+    # hardcoding either. postgres_io.py reads the same four vars.
+    HEALTHCARE_PG_HOST: warehouse
+    HEALTHCARE_PG_PORT: '5432'
+    HEALTHCARE_PG_DB: healthcare
+    HEALTHCARE_PG_USER: healthcare
+    HEALTHCARE_PG_PASSWORD: healthcare
+    # dlt reads its destination credentials from .dlt/secrets.toml, which is
+    # written for the HOST (localhost:5433). This env var overrides that inside
+    # the container, so one secrets.toml works in both places.
+    DESTINATION__POSTGRES__CREDENTIALS: postgresql://healthcare:healthcare@warehouse:5432/healthcare
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
     - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
     - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
-    # dbt project + Snowflake credentials, mounted into every Airflow service.
+    # dbt project + profile, mounted into every Airflow service.
     # The dbt project is read-write so `dbt` can write target/, logs/, dbt_packages/.
     # profiles.yml lands at the airflow user's default ~/.dbt lookup path (no --profiles-dir needed).
-    # The RSA key is mounted at the SAME absolute path the profile's private_key_path names,
-    # so the shared ~/.dbt/profiles.yml does not need editing.
+    # It needs no container-specific edit: its host/port come from the
+    # HEALTHCARE_PG_* env vars set above.
     - ../healthcare_dbt:/opt/airflow/dbt
     - /Users/sitalsitoula/.dbt/profiles.yml:/home/airflow/.dbt/profiles.yml:ro
-    - /Users/sitalsitoula/rsa_key.p8:/Users/sitalsitoula/rsa_key.p8:ro
     # ingest package: the code (PYTHONPATH'd by the DAG's ingest tasks), its dlt
     # creds (.dlt/secrets.toml found via cwd=/opt/airflow), and the base parquet.
     # All read-only; the writable scratch is the named volume below.
@@ -113,8 +127,12 @@ x-airflow-common:
       condition: service_healthy
     postgres:
       condition: service_healthy
+    warehouse:
+      condition: service_healthy
 
 services:
+  # Airflow's OWN metadata database. Nothing to do with pipeline data -- do not
+  # point dbt or dlt at this one.
   postgres:
     image: postgres:16
     environment:
@@ -125,6 +143,33 @@ services:
       - postgres-db-volume:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # The analytics warehouse -- what Snowflake used to be. dlt lands RAW here,
+  # dbt builds staging + marts here. Deliberately a SEPARATE container and
+  # volume from Airflow's metadata db above: wiping pipeline data to redo a
+  # full-refresh should never touch DAG history, and vice versa.
+  #
+  # Reachable as warehouse:5432 inside the compose network and localhost:5433
+  # from the host, so `dbt run` works from the repo venv without the container.
+  # Start it on its own with: docker compose up -d warehouse
+  warehouse:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: healthcare
+      POSTGRES_PASSWORD: healthcare
+      POSTGRES_DB: healthcare
+    ports:
+      - "5433:5432"
+    volumes:
+      - warehouse-db-volume:/var/lib/postgresql/data
+      # Schema bootstrap; runs only on an empty volume.
+      - ../warehouse/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "healthcare", "-d", "healthcare"]
       interval: 10s
       retries: 5
       start_period: 5s
@@ -359,5 +404,6 @@ services:
         condition: service_completed_successfully
 
 volumes:
-  postgres-db-volume:
+  postgres-db-volume:      # Airflow metadata
+  warehouse-db-volume:     # pipeline data (RAW + dbt models)
   ingest-work-volume:
