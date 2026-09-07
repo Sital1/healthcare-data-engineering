@@ -1,7 +1,7 @@
 """
 CLI:  python -m ingest <subcommand>
 
-  load             build (optional) + load a batch into HEALTHCARE.RAW
+  load             build (optional) + load a batch into the raw schema
   build-batch      write a delta batch to disk without loading (inspection)
   validate         check a load_id landed and is downstream-visible
   watermark show   print etl_control
@@ -28,10 +28,11 @@ log = logging.getLogger("ingest")
 
 
 def _latest_committed_load_id() -> str | None:
-    from .snowflake_io import query
-    raw = f"{config.HEALTHCARE_DB}.{config.RAW_SCHEMA}"
-    rows = query(f"SELECT MAX(load_id) AS m FROM {raw}._dlt_loads WHERE status = 0")
-    return rows[0]["M"] if rows and rows[0]["M"] else None
+    from .postgres_io import query
+    rows = query(
+        f"SELECT MAX(load_id) AS m FROM {config.RAW_SCHEMA}._dlt_loads WHERE status = 0"
+    )
+    return rows[0]["m"] if rows and rows[0]["m"] else None
 
 
 def _batch_keys(frames) -> dict[str, list[str]]:
@@ -43,7 +44,7 @@ def _batch_keys(frames) -> dict[str, list[str]]:
 
 def _log_batch(scenario: str, mode: str, keys: dict[str, list[str]]) -> None:
     """Log the run type and, per table, the business keys touched + a
-    ready-to-paste query so the rows are easy to inspect in Snowflake."""
+    ready-to-paste query so the rows are easy to inspect in the warehouse."""
     log.info("RUN TYPE: scenario=%s mode=%s tables=%s", scenario, mode,
              ",".join(keys) or "-")
     for t, ids in keys.items():
@@ -51,8 +52,10 @@ def _log_batch(scenario: str, mode: str, keys: dict[str, list[str]]) -> None:
         preview = ids if len(ids) <= 25 else ids[:12] + ["..."] + ids[-3:]
         log.info("  %-16s %3d ids: %s", t, len(ids), ", ".join(preview))
         in_list = ", ".join(f"'{i}'" for i in ids)
-        log.info("  QUERY  SELECT * FROM %s.%s.%s WHERE %s IN (%s);",
-                 config.HEALTHCARE_DB, config.DBT_SCHEMA, tgt, kcol, in_list)
+        # Schema-qualified, not database-qualified: Postgres has no
+        # cross-database references, so a three-part name would not paste.
+        log.info("  QUERY  SELECT * FROM %s.%s WHERE %s IN (%s);",
+                 config.DBT_SCHEMA, tgt, kcol, in_list)
 
 
 def cmd_load(a: argparse.Namespace) -> int:
@@ -60,7 +63,7 @@ def cmd_load(a: argparse.Namespace) -> int:
 
     if a.mode == "merge" and not a.allow_merge:
         log.error("merge mode is not compatible with this architecture "
-                  "(would delete prior RAW batches). Pass --allow-merge to force.")
+                  "(would delete prior raw batches). Pass --allow-merge to force.")
         return 3
     if a.source == "api":
         log.error("--source api lands in Phase B (api-mock service not built yet)")
@@ -185,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("load", help="build (optional) + load a batch")
     batch_args(sp)
     sp.add_argument("--mode", choices=["replace", "append", "merge"], default="append")
-    sp.add_argument("--refresh", action="store_true", help="replace mode: drop+recreate RAW tables")
+    sp.add_argument("--refresh", action="store_true", help="replace mode: drop+recreate raw tables")
     sp.add_argument("--allow-merge", action="store_true")
     sp.add_argument("--source", choices=["parquet", "api"], default="parquet")
     sp.add_argument("--emit-load-id", action="store_true", help="print only the load id as the last line")

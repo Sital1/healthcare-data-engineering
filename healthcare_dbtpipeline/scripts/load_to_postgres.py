@@ -1,8 +1,8 @@
 """
 DEPRECATED shim. The ingest logic moved to the `ingest` package.
 
-    python scripts/load_to_snowflake.py                 -> python -m ingest load --mode replace
-    python scripts/load_to_snowflake.py --late-arriving  -> python -m ingest load --mode append
+    python scripts/load_to_postgres.py                 -> python -m ingest load --mode replace
+    python scripts/load_to_postgres.py --late-arriving  -> python -m ingest load --mode append
 
 Run `python -m ingest --help` (with scripts/ on PYTHONPATH, cwd = repo root so
 dlt finds .dlt/secrets.toml) for delta batches, scenarios, validation, and the

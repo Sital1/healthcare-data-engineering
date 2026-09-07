@@ -2,7 +2,7 @@
 Post-load validation (the validate_raw task).
 
 Checks, each logged; any failure -> exit 1:
-  1. RAW._dlt_loads has a row for this load_id with status = 0 (committed).
+  1. raw._dlt_loads has a row for this load_id with status = 0 (committed).
   2. load_id is lexically greater than the previous committed load_id
      (proves the staging watermark predicate `_dlt_load_id > last_load_id`
      will actually see it).
@@ -17,11 +17,13 @@ import json
 import logging
 
 from . import config
-from .snowflake_io import query
+from .postgres_io import query
 
 log = logging.getLogger("ingest.validate")
 
-_RAW = f"{config.HEALTHCARE_DB}.{config.RAW_SCHEMA}"
+# Schema only -- Postgres has no cross-database references, so the database
+# name lives in the connection, not in the identifier.
+_RAW = config.RAW_SCHEMA
 
 
 def _manifest(load_id: str) -> dict | None:
@@ -39,7 +41,7 @@ def validate(load_id: str, tables: list[str], expect: str = "batch") -> int:
     if not committed:
         log.error("FAIL: no _dlt_loads row for load_id=%s", load_id)
         return 1
-    status = committed[0]["STATUS"]
+    status = committed[0]["status"]
     if status == 0:
         log.info("OK: load %s is committed (status=0)", load_id)
     else:
@@ -51,7 +53,7 @@ def validate(load_id: str, tables: list[str], expect: str = "batch") -> int:
         f"WHERE status = 0 AND load_id <> %(lid)s",
         lid=load_id,
     )
-    prev_max = prev[0]["M"] if prev else None
+    prev_max = prev[0]["m"] if prev else None
     if prev_max is None or load_id > prev_max:
         log.info("OK: load_id %s > previous %s (downstream-visible)", load_id, prev_max)
     else:
@@ -72,7 +74,7 @@ def validate(load_id: str, tables: list[str], expect: str = "batch") -> int:
                 f"SELECT count(*) AS c FROM {_RAW}.{config.RAW_TABLE[t]} "
                 f"WHERE _dlt_load_id = %(lid)s",
                 lid=load_id,
-            )[0]["C"]
+            )[0]["c"]
             if got == expected:
                 log.info("OK: %s landed %s rows for this load", t, got)
             else:

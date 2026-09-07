@@ -1,9 +1,9 @@
 """
 Single source of truth for names, keys, paths, and the watermark model map.
 
-Nothing here talks to Snowflake or dlt -- it is pure constants + small helpers
-so every other module agrees on the 7 tables, their business keys, and which
-dbt model owns each table's etl_control bookmark.
+Nothing here talks to the warehouse or dlt -- it is pure constants + small
+helpers so every other module agrees on the 7 tables, their business keys, and
+which dbt model owns each table's etl_control bookmark.
 """
 
 from __future__ import annotations
@@ -14,11 +14,15 @@ from pathlib import Path
 # repo root = .../healthcare_dbtpipeline  (this file is scripts/ingest/config.py)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# --- Snowflake identifiers -------------------------------------------------
-HEALTHCARE_DB = "HEALTHCARE"
-RAW_SCHEMA = "RAW"
+# --- warehouse identifiers -------------------------------------------------
+# All lower case: Postgres folds unquoted identifiers down, and quoting an
+# upper-case name everywhere would be pure friction. Postgres also has no
+# cross-database references, so HEALTHCARE_DB names the connection's database
+# and is NOT used as a prefix in SQL -- qualify with the schema only.
+HEALTHCARE_DB = "healthcare"
+RAW_SCHEMA = "raw"
 # dbt marts + etl_control live here (profiles.yml: profile healthcare_dbt -> schema).
-DBT_SCHEMA = os.environ.get("HEALTHCARE_DBT_SCHEMA", "DBT_SSITOULA")
+DBT_SCHEMA = os.environ.get("HEALTHCARE_DBT_SCHEMA", "dbt_ssitoula")
 
 # --- the 7 source tables, in load order ---------------------------------
 TABLES: list[str] = [
@@ -31,8 +35,10 @@ TABLES: list[str] = [
     "pcp_assignment",
 ]
 
-# resource/table name -> Snowflake RAW table name (dlt upper-cases on Snowflake)
-RAW_TABLE: dict[str, str] = {t: t.upper() for t in TABLES}
+# resource/table name -> raw table name. Identity on Postgres, where dlt
+# normalises to lower case; it upper-cased on Snowflake, which is why this
+# indirection exists at all.
+RAW_TABLE: dict[str, str] = {t: t for t in TABLES}
 
 # natural / business key per table (the dedupe + merge key downstream)
 BUSINESS_KEY: dict[str, str] = {

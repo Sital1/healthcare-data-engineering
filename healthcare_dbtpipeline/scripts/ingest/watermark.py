@@ -13,12 +13,14 @@ from __future__ import annotations
 import logging
 
 from . import config
-from .snowflake_io import execute, query
+from .postgres_io import execute, query
 
 log = logging.getLogger("ingest.watermark")
 
-_CTL = f"{config.HEALTHCARE_DB}.{config.DBT_SCHEMA}.etl_control"
-_LOADS = f"{config.HEALTHCARE_DB}.{config.RAW_SCHEMA}._dlt_loads"
+# Schema-qualified only -- Postgres has no cross-database references, so the
+# database name lives in the connection, not in the identifier.
+_CTL = f"{config.DBT_SCHEMA}.etl_control"
+_LOADS = f"{config.RAW_SCHEMA}._dlt_loads"
 
 
 def show() -> int:
@@ -29,11 +31,11 @@ def show() -> int:
     if not rows:
         log.warning("etl_control is empty (run `dbt run-operation init_etl_control`)")
         return 0
-    w = max(len(r["MODEL_NAME"]) for r in rows)
+    w = max(len(r["model_name"]) for r in rows)
     print(f"{'model_name':<{w}}  {'last_load_id':<22}  last_run_at            rows")
     for r in rows:
-        print(f"{r['MODEL_NAME']:<{w}}  {str(r['LAST_LOAD_ID']):<22}  "
-              f"{str(r['LAST_RUN_AT']):<21}  {r['ROWS_PROCESSED']}")
+        print(f"{r['model_name']:<{w}}  {str(r['last_load_id']):<22}  "
+              f"{str(r['last_run_at']):<21}  {r['rows_processed']}")
     return 0
 
 
@@ -41,11 +43,14 @@ def _resolve_target(to_load_id: str | None, to_timestamp: str | None) -> str:
     if to_load_id:
         return to_load_id
     row = query(
+        # to_timestamp(epoch), not a CAST: the load id's prefix is epoch
+        # seconds, and Postgres will not read '1788068973' as a timestamp.
         f"SELECT MIN(load_id) AS m FROM {_LOADS} "
-        f"WHERE status = 0 AND CAST(SPLIT_PART(load_id, '.', 1) AS TIMESTAMP) >= %(ts)s",
+        f"WHERE status = 0 "
+        f"  AND to_timestamp(split_part(load_id, '.', 1)::double precision) >= %(ts)s",
         ts=to_timestamp,
     )
-    m = row[0]["M"] if row else None
+    m = row[0]["m"] if row else None
     if not m:
         raise ValueError(f"no committed load on/after {to_timestamp}")
     return m
@@ -68,7 +73,7 @@ def rewind(model: str, to_load_id: str | None = None, to_timestamp: str | None =
             log.error("FAIL: no etl_control row for %s", m)
             rc = 1
             continue
-        current = cur_rows[0]["L"]
+        current = cur_rows[0]["l"]
         if current is not None and target > current and not force:
             log.error("REFUSED: %s current=%s -> target=%s is a FORWARD move "
                       "(use --force to override)", m, current, target)
@@ -78,7 +83,9 @@ def rewind(model: str, to_load_id: str | None = None, to_timestamp: str | None =
             log.info("DRY-RUN: would set %s.last_load_id %s -> %s", m, current, target)
             continue
         execute(
-            f"UPDATE {_CTL} SET last_load_id = %(t)s, last_run_at = current_timestamp() "
+            # current_timestamp, no parentheses -- Postgres spells it as a
+            # bare keyword, unlike Snowflake's function form.
+            f"UPDATE {_CTL} SET last_load_id = %(t)s, last_run_at = current_timestamp "
             f"WHERE model_name = %(m)s",
             t=target, m=m,
         )

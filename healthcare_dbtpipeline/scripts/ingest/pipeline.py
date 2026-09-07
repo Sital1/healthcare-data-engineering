@@ -3,13 +3,13 @@ dlt pipeline runner.
 
 run_load() is the single place that calls dlt. It also writes a per-load
 manifest (expected row count per table) that validate.py checks against what
-actually landed in Snowflake.
+actually landed in the warehouse.
 
 Load modes:
   replace  -- full drop+reload. Bootstrap / the one-time NaT migration only.
-  append   -- every incremental delta batch. RAW is deliberately append-only
+  append   -- every incremental delta batch. raw is deliberately append-only
               (the SCD2 dims and backfill replay both need old _dlt_load_id
-              batches to stay in RAW).
+              batches to stay in raw).
   merge    -- kept for experimentation; NOT compatible with this architecture
               (would delete prior batches). Requires --allow-merge.
 """
@@ -27,7 +27,11 @@ from . import config
 from .sources import healthcare_raw
 
 PIPELINE_NAME = "healthcare_raw_load"
-DATASET = "RAW"
+# Lower case: dlt normalises the dataset name to lower case on Postgres
+# anyway, and spelling it that way here keeps the schema dlt creates
+# identical to the one warehouse/init/01_schemas.sql pre-creates. It used to
+# read "RAW" and rely on Snowflake's upper-casing.
+DATASET = "raw"
 
 
 @dataclass
@@ -58,7 +62,7 @@ def run_load(
 
     pipeline = dlt.pipeline(
         pipeline_name=PIPELINE_NAME,
-        destination="snowflake",
+        destination="postgres",
         dataset_name=DATASET,
     )
 
@@ -71,8 +75,9 @@ def run_load(
 
     run_kwargs = {}
     if mode == "replace" and refresh:
-        # drop the RAW tables (and stale *__v_text variant columns) and recreate
-        # from the Arrow schema -- used once for the NaT/type migration.
+        # drop the raw tables (and stale *__v_text variant columns) and recreate
+        # from the Arrow schema -- used once for the NaT/type migration, and
+        # again to bootstrap the empty Postgres warehouse.
         run_kwargs["refresh"] = "drop_resources"
 
     load_info = pipeline.run(source, **run_kwargs)
