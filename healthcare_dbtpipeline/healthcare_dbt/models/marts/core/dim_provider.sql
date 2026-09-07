@@ -41,15 +41,15 @@
     'accepting_new_patients'
 ] -%}
 
-{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
+{#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
+    needs no conversion function wrapped around it. -#}
+{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
 
-{%- set scd2_hash_src -%}
-MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd2_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
-{%- endset -%}
-
-{%- set scd1_hash_src -%}
-MD5(TO_JSON(ARRAY_CONSTRUCT({% for c in scd1_cols %}{{ c }}{% if not loop.last %}, {% endif %}{% endfor %})))
-{%- endset -%}
+{#- Hashes keep NULL distinct from '' -- a plain concat with a placeholder
+    string would collide the two. See macros/json_hash.sql. Unqualified here
+    because the final SELECT reads from a single CTE. -#}
+{%- set scd2_hash_src = json_hash(scd2_cols) -%}
+{%- set scd1_hash_src = json_hash(scd1_cols) -%}
 
 
 {#- ---------- pre-hook A: close SCD2-changed rows ---------- -#}
@@ -66,9 +66,7 @@ FROM {% raw %}{{ ref('stg_providers') }}{% endraw %} AS src
 WHERE dm.pcp_id = src.pcp_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
-  AND dm.attr_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
-        {% for c in scd2_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
-      )))
+  AND dm.attr_hash IS DISTINCT FROM {{ json_hash(scd2_cols, 'src') }}
 {% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
@@ -81,29 +79,25 @@ SET
 {%- for c in scd1_cols %}
     {{ c }} = src.{{ c }},
 {%- endfor %}
-    scd1_hash      = MD5(TO_JSON(ARRAY_CONSTRUCT(
-        {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
-      ))),
+    scd1_hash      = {{ json_hash(scd1_cols, 'src') }},
     src_load_id    = src.src_load_id,
     dbt_updated_at = {{ run_ts }}
 FROM {% raw %}{{ ref('stg_providers') }}{% endraw %} AS src
 WHERE dm.pcp_id = src.pcp_id
   AND dm.scd_valid_to IS NULL
   AND src.is_valid = TRUE
-  AND dm.scd1_hash IS DISTINCT FROM MD5(TO_JSON(ARRAY_CONSTRUCT(
-        {% for c in scd1_cols %}src.{{ c }}{% if not loop.last %}, {% endif %}{% endfor %}
-      )))
+  AND dm.scd1_hash IS DISTINCT FROM {{ json_hash(scd1_cols, 'src') }}
 {% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
-{#- ---------- post-hook A: self-register in etl_control ---------- -#}
+{#- ---------- post-hook A: self-register in etl_control ----------
+    ON CONFLICT rather than MERGE ... WHEN NOT MATCHED: etl_control.model_name
+    is the primary key, so the constraint already states the rule. -#}
 {%- set hook_register -%}
-MERGE INTO {{ target.schema }}.etl_control AS ctl
-USING (SELECT 'dim_provider' AS model_name) AS s
-   ON ctl.model_name = s.model_name
-WHEN NOT MATCHED THEN INSERT (model_name, last_load_id, last_run_at, rows_processed)
-     VALUES ('dim_provider', '0', NULL, NULL)
+INSERT INTO {{ target.schema }}.etl_control (model_name, last_load_id, last_run_at, rows_processed)
+VALUES ('dim_provider', '0', NULL, NULL)
+ON CONFLICT (model_name) DO NOTHING
 {%- endset -%}
 
 
@@ -123,11 +117,18 @@ WHERE model_name = 'dim_provider'
 {%- endset -%}
 
 
+{#- incremental_strategy: delete+insert, not merge. dbt-postgres implements
+    it as "DELETE the incoming keys, then INSERT" in one transaction -- the
+    same upsert semantic, and supported on every Postgres version (MERGE
+    needs 15+). Every row this model emits is a NEW version with a freshly
+    generated surrogate key, so the delete leg normally matches nothing; it
+    only earns its keep on a re-run of the same batch, where it is what makes
+    the run idempotent. -#}
 {{
     config(
         materialized     = 'incremental',
         unique_key       = 'provider_key',
-        incremental_strategy = 'merge',
+        incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
         pre_hook  = [hook_close_scd2, hook_update_scd1],
         post_hook = [hook_register, hook_watermark]
@@ -176,7 +177,7 @@ resolved AS (
     SELECT
         *,
         CASE
-            WHEN is_first_version THEN TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z')
+            WHEN is_first_version THEN TIMESTAMPTZ '1900-01-01T00:00:00Z'
             ELSE {{ run_ts }}
         END AS scd_valid_from,
         CASE
@@ -202,7 +203,7 @@ SELECT
     {{ scd1_hash_src }}         AS scd1_hash,
 
     scd_valid_from,
-    CAST(NULL AS TIMESTAMP_LTZ) AS scd_valid_to,
+    CAST(NULL AS TIMESTAMPTZ) AS scd_valid_to,
     valid_from_source,
     src_load_id,
     {{ run_ts }}                AS dbt_updated_at
@@ -212,7 +213,7 @@ FROM resolved
 {% else %}
 
 SELECT
-    {{ dbt_utils.generate_surrogate_key(['src.pcp_id', "TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z')", 'src.src_load_id']) }} AS provider_key,
+    {{ dbt_utils.generate_surrogate_key(['src.pcp_id', "TIMESTAMPTZ '1900-01-01T00:00:00Z'", 'src.src_load_id']) }} AS provider_key,
     src.pcp_id,
 
     {%- for c in scd2_cols %}
@@ -225,8 +226,8 @@ SELECT
     {{ scd2_hash_src }}            AS attr_hash,
     {{ scd1_hash_src }}            AS scd1_hash,
 
-    TO_TIMESTAMP_LTZ('1900-01-01T00:00:00Z') AS scd_valid_from,
-    CAST(NULL AS TIMESTAMP_LTZ)    AS scd_valid_to,
+    TIMESTAMPTZ '1900-01-01T00:00:00Z' AS scd_valid_from,
+    CAST(NULL AS TIMESTAMPTZ)    AS scd_valid_to,
     'sentinel'                     AS valid_from_source,
     src.src_load_id                AS src_load_id,
     {{ run_ts }}                   AS dbt_updated_at

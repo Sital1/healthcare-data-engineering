@@ -2,9 +2,9 @@
     fact_pcp_assignment — incremental fact, no SCD2 / no bitemporal
 
     Same shape as fact_enrollment, for the same reasons: plain upsert
-    (materialized incremental, unique_key = assignment_id, merge), no
+    (materialized incremental, unique_key = assignment_id, delete+insert), no
     pre_hooks -- an assignment is a transaction, not a slowly-changing
-    entity, so dbt's native merge is already correct.
+    entity, so dbt's own upsert is already correct.
 
     member_key/provider_key resolved via point-in-time LEFT JOIN against
     each dimension's valid interval on effective_date. LEFT, not INNER, for
@@ -20,7 +20,9 @@
     enrollment_source).
 -#}
 
-{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
+{#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
+    needs no conversion function wrapped around it. -#}
+{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
 
 {%- set watermark -%}
 COALESCE(
@@ -30,13 +32,13 @@ COALESCE(
 {%- endset -%}
 
 
-{#- ---------- post-hook A: self-register in etl_control ---------- -#}
+{#- ---------- post-hook A: self-register in etl_control ----------
+    ON CONFLICT rather than MERGE ... WHEN NOT MATCHED: etl_control.model_name
+    is the primary key, so the constraint already states the rule. -#}
 {%- set hook_register -%}
-MERGE INTO {{ target.schema }}.etl_control AS ctl
-USING (SELECT 'fact_pcp_assignment' AS model_name) AS s
-   ON ctl.model_name = s.model_name
-WHEN NOT MATCHED THEN INSERT (model_name, last_load_id, last_run_at, rows_processed)
-     VALUES ('fact_pcp_assignment', '0', NULL, NULL)
+INSERT INTO {{ target.schema }}.etl_control (model_name, last_load_id, last_run_at, rows_processed)
+VALUES ('fact_pcp_assignment', '0', NULL, NULL)
+ON CONFLICT (model_name) DO NOTHING
 {%- endset -%}
 
 
@@ -56,11 +58,16 @@ WHERE model_name = 'fact_pcp_assignment'
 {%- endset -%}
 
 
+{#- incremental_strategy: delete+insert, not merge. dbt-postgres implements
+    it as "DELETE the incoming keys, then INSERT" in one transaction, which is
+    exactly the upsert-on-business-key semantic this fact wants, and works on
+    every Postgres version (MERGE needs 15+). A corrected transaction replaces
+    its own row in place, no fan-out. -#}
 {{
     config(
         materialized     = 'incremental',
         unique_key       = 'assignment_id',
-        incremental_strategy = 'merge',
+        incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
         post_hook = [hook_register, hook_watermark]
     )
@@ -98,9 +105,9 @@ FROM src
 -- member: point-in-time match on dim_member's business-time interval
 LEFT JOIN {{ ref('dim_member') }} dm
        ON dm.member_id = src.member_id
-      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, '9999-12-31')
+      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, TIMESTAMPTZ '9999-12-31')
 
 -- provider: point-in-time match, single-timeline interval
 LEFT JOIN {{ ref('dim_provider') }} dp
        ON dp.pcp_id = src.pcp_id
-      AND src.effective_date BETWEEN dp.scd_valid_from AND COALESCE(dp.scd_valid_to, '9999-12-31')
+      AND src.effective_date BETWEEN dp.scd_valid_from AND COALESCE(dp.scd_valid_to, TIMESTAMPTZ '9999-12-31')

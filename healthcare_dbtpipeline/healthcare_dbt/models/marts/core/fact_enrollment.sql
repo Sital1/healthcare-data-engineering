@@ -2,11 +2,11 @@
     fact_enrollment — incremental fact, no SCD2 / no bitemporal
 
     Unlike every dim built so far, this is a plain upsert: materialized
-    incremental, unique_key = enrollment_id, incremental_strategy = merge.
+    incremental, unique_key = enrollment_id, delete+insert.
     No pre_hooks -- there's no expire/insert dance here, because a fact row
     represents one transaction, not a slowly-changing entity's history.
-    dbt's native merge (update on key match, insert if new) is already the
-    correct semantic.
+    dbt's own upsert (replace the row for a key that comes back, insert it
+    if it is new) is already the correct semantic.
 
     member_key/plan_key/group_key are resolved via point-in-time LEFT JOINs
     against each dimension's valid interval, keyed on effective_date. LEFT,
@@ -31,7 +31,9 @@
     current state, not stored here.
 -#}
 
-{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
+{#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
+    needs no conversion function wrapped around it. -#}
+{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
 
 {%- set watermark -%}
 COALESCE(
@@ -41,13 +43,13 @@ COALESCE(
 {%- endset -%}
 
 
-{#- ---------- post-hook A: self-register in etl_control ---------- -#}
+{#- ---------- post-hook A: self-register in etl_control ----------
+    ON CONFLICT rather than MERGE ... WHEN NOT MATCHED: etl_control.model_name
+    is the primary key, so the constraint already states the rule. -#}
 {%- set hook_register -%}
-MERGE INTO {{ target.schema }}.etl_control AS ctl
-USING (SELECT 'fact_enrollment' AS model_name) AS s
-   ON ctl.model_name = s.model_name
-WHEN NOT MATCHED THEN INSERT (model_name, last_load_id, last_run_at, rows_processed)
-     VALUES ('fact_enrollment', '0', NULL, NULL)
+INSERT INTO {{ target.schema }}.etl_control (model_name, last_load_id, last_run_at, rows_processed)
+VALUES ('fact_enrollment', '0', NULL, NULL)
+ON CONFLICT (model_name) DO NOTHING
 {%- endset -%}
 
 
@@ -67,11 +69,16 @@ WHERE model_name = 'fact_enrollment'
 {%- endset -%}
 
 
+{#- incremental_strategy: delete+insert, not merge. dbt-postgres implements
+    it as "DELETE the incoming keys, then INSERT" in one transaction, which is
+    exactly the upsert-on-business-key semantic this fact wants, and works on
+    every Postgres version (MERGE needs 15+). A corrected transaction replaces
+    its own row in place, no fan-out. -#}
 {{
     config(
         materialized     = 'incremental',
         unique_key       = 'enrollment_id',
-        incremental_strategy = 'merge',
+        incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
         post_hook = [hook_register, hook_watermark]
     )
@@ -120,14 +127,14 @@ FROM src
 -- member: point-in-time match on the dimension's business-time interval
 LEFT JOIN {{ ref('dim_member') }} dm
        ON dm.member_id = src.member_id
-      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, '9999-12-31')
+      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, TIMESTAMPTZ '9999-12-31')
 
 -- plan: same point-in-time pattern, single-timeline interval
 LEFT JOIN {{ ref('dim_plan') }} dp
        ON dp.plan_id = src.plan_id
-      AND src.effective_date BETWEEN dp.scd_valid_from AND COALESCE(dp.scd_valid_to, '9999-12-31')
+      AND src.effective_date BETWEEN dp.scd_valid_from AND COALESCE(dp.scd_valid_to, TIMESTAMPTZ '9999-12-31')
 
 -- group: same point-in-time pattern
 LEFT JOIN {{ ref('dim_group') }} dg
        ON dg.group_id = src.group_id
-      AND src.effective_date BETWEEN dg.scd_valid_from AND COALESCE(dg.scd_valid_to, '9999-12-31')
+      AND src.effective_date BETWEEN dg.scd_valid_from AND COALESCE(dg.scd_valid_to, TIMESTAMPTZ '9999-12-31')

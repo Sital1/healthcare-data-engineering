@@ -2,9 +2,9 @@
     fact_billing — incremental fact, no SCD2 / no bitemporal
 
     Same shape as fact_enrollment/fact_pcp_assignment: plain upsert
-    (materialized incremental, unique_key = billing_id, merge), no
+    (materialized incremental, unique_key = billing_id, delete+insert), no
     pre_hooks -- a billing transaction isn't a slowly-changing entity, so
-    dbt's native merge is already correct.
+    dbt's own upsert is already correct.
 
     member_key resolved via point-in-time LEFT JOIN against dim_member on
     billing_period_start. enrollment_id is a degenerate dimension -- carried
@@ -25,7 +25,9 @@
     stale without this row itself changing."
 -#}
 
-{%- set run_ts = "TO_TIMESTAMP_LTZ('" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "')" -%}
+{#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
+    needs no conversion function wrapped around it. -#}
+{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
 
 {%- set watermark -%}
 COALESCE(
@@ -35,13 +37,13 @@ COALESCE(
 {%- endset -%}
 
 
-{#- ---------- post-hook A: self-register in etl_control ---------- -#}
+{#- ---------- post-hook A: self-register in etl_control ----------
+    ON CONFLICT rather than MERGE ... WHEN NOT MATCHED: etl_control.model_name
+    is the primary key, so the constraint already states the rule. -#}
 {%- set hook_register -%}
-MERGE INTO {{ target.schema }}.etl_control AS ctl
-USING (SELECT 'fact_billing' AS model_name) AS s
-   ON ctl.model_name = s.model_name
-WHEN NOT MATCHED THEN INSERT (model_name, last_load_id, last_run_at, rows_processed)
-     VALUES ('fact_billing', '0', NULL, NULL)
+INSERT INTO {{ target.schema }}.etl_control (model_name, last_load_id, last_run_at, rows_processed)
+VALUES ('fact_billing', '0', NULL, NULL)
+ON CONFLICT (model_name) DO NOTHING
 {%- endset -%}
 
 
@@ -61,11 +63,16 @@ WHERE model_name = 'fact_billing'
 {%- endset -%}
 
 
+{#- incremental_strategy: delete+insert, not merge. dbt-postgres implements
+    it as "DELETE the incoming keys, then INSERT" in one transaction, which is
+    exactly the upsert-on-business-key semantic this fact wants, and works on
+    every Postgres version (MERGE needs 15+). A corrected transaction replaces
+    its own row in place, no fan-out. -#}
 {{
     config(
         materialized     = 'incremental',
         unique_key       = 'billing_id',
-        incremental_strategy = 'merge',
+        incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
         post_hook = [hook_register, hook_watermark]
     )
@@ -118,4 +125,4 @@ FROM src
 -- anchored on billing_period_start (this fact's own effective date).
 LEFT JOIN {{ ref('dim_member') }} dm
        ON dm.member_id = src.member_id
-      AND src.billing_period_start BETWEEN dm.valid_from AND COALESCE(dm.valid_to, '9999-12-31')
+      AND src.billing_period_start BETWEEN dm.valid_from AND COALESCE(dm.valid_to, TIMESTAMPTZ '9999-12-31')
