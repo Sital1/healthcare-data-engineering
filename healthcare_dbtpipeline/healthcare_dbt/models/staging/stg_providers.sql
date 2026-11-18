@@ -80,17 +80,30 @@ cleansed AS (
         panel_capacity,
 
         _dlt_load_id                                                      AS src_load_id,
-        {{ dlt_load_timestamp() }}                                        AS loaded_at
+        {{ dlt_load_timestamp() }}                                        AS loaded_at,
+
+        dup_count_in_load
 
     FROM deduped
 
 )
 
--- Joined back to `deduped` for dup_count_in_load rather than carrying it
--- through `cleansed` and dropping it again: Postgres has no
--- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
+-- Explicit column list so dup_count_in_load stays internal (Postgres has no
+-- `SELECT * EXCLUDE`). See stg_groups for why this is not a join back to
+-- `deduped`.
 SELECT
-    c.*,
+    c.pcp_id,
+    c.npi,
+    c.first_name,
+    c.last_name,
+    c.specialty,
+    c.group_practice,
+    c.address,
+    c.state,
+    c.accepting_new_patients,
+    c.panel_capacity,
+    c.src_load_id,
+    c.loaded_at,
 
     NULLIF(
         array_to_string(
@@ -104,7 +117,7 @@ SELECT
                 CASE WHEN c.last_name IS NULL                      THEN 'missing_last_name' END,
                 CASE WHEN c.panel_capacity IS NULL
                       OR c.panel_capacity <= 0                     THEN 'invalid_panel_capacity' END,
-                CASE WHEN d.dup_count_in_load > 1                  THEN 'duplicate_pcp_id_in_load' END
+                CASE WHEN c.dup_count_in_load > 1                  THEN 'duplicate_pcp_id_in_load' END
             ]::text[],
             ', '
         ),
@@ -127,4 +140,3 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
-JOIN deduped d ON d.pcp_id = c.pcp_id

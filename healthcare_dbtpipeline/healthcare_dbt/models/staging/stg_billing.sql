@@ -87,17 +87,31 @@ cleansed AS (
         TRIM(invoice_number)                                               AS invoice_number,
 
         _dlt_load_id                                                       AS src_load_id,
-        {{ dlt_load_timestamp() }}                                         AS loaded_at
+        {{ dlt_load_timestamp() }}                                         AS loaded_at,
+
+        dup_count_in_load
 
     FROM deduped
 
 )
 
--- Joined back to `deduped` for dup_count_in_load rather than carrying it
--- through `cleansed` and dropping it again: Postgres has no
--- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
+-- Explicit column list so dup_count_in_load stays internal (Postgres has no
+-- `SELECT * EXCLUDE`). See stg_groups for why this is not a join back to
+-- `deduped`.
 SELECT
-    c.*,
+    c.billing_id,
+    c.enrollment_id,
+    c.member_id,
+    c.billing_period_start,
+    c.billing_period_end,
+    c.premium_amount,
+    c.employer_contribution,
+    c.employee_contribution,
+    c.payment_status,
+    c.payment_date,
+    c.invoice_number,
+    c.src_load_id,
+    c.loaded_at,
 
     NULLIF(
         array_to_string(
@@ -118,7 +132,7 @@ SELECT
                       AND c.billing_period_start IS NOT NULL
                       AND c.billing_period_end < c.billing_period_start
                                                                       THEN 'invalid_billing_period' END,
-                CASE WHEN d.dup_count_in_load > 1                    THEN 'duplicate_billing_id_in_load' END
+                CASE WHEN c.dup_count_in_load > 1                    THEN 'duplicate_billing_id_in_load' END
             ]::text[],
             ', '
         ),
@@ -146,4 +160,3 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
-JOIN deduped d ON d.billing_id = c.billing_id

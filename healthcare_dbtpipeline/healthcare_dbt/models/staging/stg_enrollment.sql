@@ -117,17 +117,40 @@ cleansed AS (
         updated_at                                                         AS raw_updated_at,
 
         _dlt_load_id                                                       AS src_load_id,
-        {{ dlt_load_timestamp() }}                                         AS loaded_at
+        {{ dlt_load_timestamp() }}                                         AS loaded_at,
+
+        dup_count_in_load
 
     FROM deduped
 
 )
 
--- Joined back to `deduped` for dup_count_in_load rather than carrying it
--- through `cleansed` and dropping it again: Postgres has no
--- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
+-- Explicit column list so dup_count_in_load stays internal (Postgres has no
+-- `SELECT * EXCLUDE`). See stg_groups for why this is not a join back to
+-- `deduped`.
 SELECT
-    c.*,
+    c.enrollment_id,
+    c.member_id,
+    c.plan_id,
+    c.group_id,
+    c.coverage_type,
+    c.effective_date,
+    c.termination_date,
+    c.transaction_date,
+    c.is_retro_enrollment,
+    c.is_cobra,
+    c.cobra_start_date,
+    c.cobra_end_date,
+    c.dual_eligible,
+    c.aging_out_term_date,
+    c.subscriber_relationship,
+    c.relationship_description,
+    c.enrollment_source,
+    c.segment_id,
+    c.raw_created_at,
+    c.raw_updated_at,
+    c.src_load_id,
+    c.loaded_at,
 
     NULLIF(
         array_to_string(
@@ -140,7 +163,7 @@ SELECT
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date    THEN 'termination_before_effective' END,
                 CASE WHEN c.member_id LIKE 'MBR_ORPHAN%'           THEN 'orphan_member_id' END,
-                CASE WHEN d.dup_count_in_load > 1                  THEN 'duplicate_enrollment_id_in_load' END
+                CASE WHEN c.dup_count_in_load > 1                  THEN 'duplicate_enrollment_id_in_load' END
             ]::text[],
             ', '
         ),
@@ -169,4 +192,3 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
-JOIN deduped d ON d.enrollment_id = c.enrollment_id

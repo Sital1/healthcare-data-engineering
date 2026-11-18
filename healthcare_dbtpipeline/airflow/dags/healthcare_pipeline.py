@@ -43,7 +43,9 @@ DBT = "/home/airflow/dbt_venv/bin/dbt"
 DBT_DIRS = "--project-dir /opt/airflow/dbt --profiles-dir /home/airflow/.dbt"
 
 # The ingest package + its own venv (see airflow/Dockerfile, docker-compose.yaml).
-# cwd=/opt/airflow so dlt / snowflake_io find /opt/airflow/.dlt/secrets.toml.
+# cwd=/opt/airflow so dlt / postgres_io find /opt/airflow/.dlt/secrets.toml.
+# That file names the host's published port; docker-compose.yaml overrides its
+# host/port with DESTINATION__POSTGRES__CREDENTIALS__HOST/__PORT (warehouse:5432).
 INGEST_PY = "/home/airflow/ingest_venv/bin/python"
 INGEST_ENV = "PYTHONPATH=/opt/airflow/ingest_src"
 INGEST_CWD = "/opt/airflow"
@@ -55,9 +57,10 @@ def alert_on_failure(context: dict) -> None:
     exhausted (intermediate attempts end in `up_for_retry`, not `failed`).
 
     Log-only for now. Step 4.3b swaps the body for an INSERT into
-    HEALTHCARE.MARTS.DBT_RUN_LOG once snowflake-connector-python (or an Airflow
-    Snowflake connection) is available in the scheduler env -- the callback runs
-    in the scheduler process, which today has neither.
+    dbt_ssitoula.dbt_run_log once psycopg2 (or an Airflow Postgres connection
+    pointed at the warehouse, not at Airflow's own metadata db) is available in
+    the scheduler env -- the callback runs in the scheduler process, which
+    today has neither.
     """
     ti = context["task_instance"]
     exc = context.get("exception")

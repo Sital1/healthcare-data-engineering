@@ -366,6 +366,75 @@ Build and test each of these explicitly:
 
 ---
 
+## Open: Late-Arriving Data Process (revisit later — nothing decided)
+
+Added 2026-11-17. Notes for designing a deliberate process; no approach below
+is chosen yet. Two different problems share the "late-arriving" name and need
+separate answers.
+
+### A. Fact arrives before (or without) its dimension row
+
+A billing/enrollment/PCP row references a `member_id` or `pcp_id` that is not
+in `dim_member` / `dim_provider` yet. Today: the point-in-time `LEFT JOIN`
+leaves `member_key` / `provider_key` NULL and the `test_core` not_null tests
+flag it (`error` on fact_enrollment.member_key and
+fact_pcp_assignment.provider_key, `warn` elsewhere). That catches it but does
+not *handle* it.
+
+Options to evaluate:
+
+1. **Keep NULL keys + test (current).** Simple and visible, but every run is
+   red until the member shows up, and reports that join to the dim drop the row.
+2. **One static "Unknown" placeholder row** (e.g. `member_key = '-1'`) that
+   unresolved facts point at. Reports stop losing rows. But the fact never
+   gets re-pointed when the real member arrives unless something re-resolves it.
+3. **Inferred member row** (Kimball "inferred member"): on first sight of an
+   unknown `member_id`, insert a stub dim row for that natural key with
+   `is_inferred = TRUE` and NULL attributes. When the real member arrives,
+   overwrite the stub in place (not a new SCD2 version) and clear the flag.
+   Facts keep a real, specific key from day one.
+4. **Hold the fact row** in a quarantine/pending table and retry the join on
+   later runs, then alert if it is still unresolved after N days.
+
+Questions to answer whichever option is picked:
+
+- **Re-resolving keys.** Facts are upserts keyed on the business id and only
+  reprocess when the fact row itself changes. Something has to revisit
+  NULL/placeholder keys after the dimension catches up. A separate step? A
+  `where member_key is null or member_key = '-1'` pass in the fact model?
+- **Late vs. never.** How to tell a genuinely late member from a real orphan
+  (the seeded `MBR_ORPHAN_*` / `PCP_INVALID_*` cases)? Time threshold? Source
+  confirmation?
+- **Point-in-time interaction.** An inferred/placeholder row needs a valid
+  interval wide enough to cover the fact's date ('1900-01-01' sentinel?).
+- **Test severity.** Once handled, should the not_null tests become "count of
+  placeholder/inferred keys older than N days" instead?
+
+### B. Dimension change arrives out of order (backdated SCD2 correction)
+
+`late_arriving_record` scenario: a member change whose `updated_at` predates
+the current version's `valid_from`. With the guard in `dim_member.sql`
+pre-hook A commented out, this produces inverted intervals
+(`valid_to < valid_from`) and overlapping versions, so fact joins can match two
+versions. With the guard in place, the correction is silently dropped. The
+requirement is that `dim_member` always shows accurate history. Approach
+**undecided**. Also see the "Late-arriving record" row in Phase 5 for the
+related gap: corrections to an already-closed version are not written at all.
+
+### C. Coverage gap from removing the staging relationships tests
+
+The 8 staging `relationships` tests were removed (2026-11-17). They compared
+one batch against another batch, so on normal runs they warned on valid rows
+(e.g. billing for an existing member who did not change that day), and on a
+full reload Postgres planned them as nested loops (~56s for one test). The
+member/plan/group/provider checks are covered by the `test_core` key not_null
+tests against the full dimensions. **Not covered anymore:**
+`fact_billing.enrollment_id` and `fact_pcp_assignment.enrollment_id` →
+`fact_enrollment`. If wanted back, add them as full-table relationships tests
+on the facts, not on staging.
+
+---
+
 ## Deliverables Checklist
 
 - [x] Snowflake + dbt connected and `dbt debug` green

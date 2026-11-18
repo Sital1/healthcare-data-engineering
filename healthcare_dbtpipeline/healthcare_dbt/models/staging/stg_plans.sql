@@ -101,17 +101,37 @@ cleansed AS (
         TRIM(hios_plan_id)                                                AS hios_plan_id,
 
         _dlt_load_id                                                      AS src_load_id,
-        {{ dlt_load_timestamp() }}                                        AS loaded_at
+        {{ dlt_load_timestamp() }}                                        AS loaded_at,
+
+        dup_count_in_load
 
     FROM deduped
 
 )
 
--- Joined back to `deduped` for dup_count_in_load rather than carrying it
--- through `cleansed` and dropping it again: Postgres has no
--- `SELECT * EXCLUDE (col)`. See stg_groups for the full reasoning.
+-- Explicit column list so dup_count_in_load stays internal (Postgres has no
+-- `SELECT * EXCLUDE`). See stg_groups for why this is not a join back to
+-- `deduped`.
 SELECT
-    c.*,
+    c.plan_id,
+    c.plan_name,
+    c.plan_type,
+    c.metal_tier,
+    c.network_id,
+    c.formulary_id,
+    c.individual_deductible,
+    c.family_deductible,
+    c.individual_oop_max,
+    c.family_oop_max,
+    c.pcp_copay,
+    c.specialist_copay,
+    c.effective_date,
+    c.termination_date,
+    c.rx_bin,
+    c.rx_pcn,
+    c.hios_plan_id,
+    c.src_load_id,
+    c.loaded_at,
 
     NULLIF(
         array_to_string(
@@ -138,7 +158,7 @@ SELECT
                       AND c.effective_date > CURRENT_DATE            THEN 'future_effective_date' END,
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date       THEN 'termination_before_effective' END,
-                CASE WHEN d.dup_count_in_load > 1                     THEN 'duplicate_plan_id_in_load' END
+                CASE WHEN c.dup_count_in_load > 1                     THEN 'duplicate_plan_id_in_load' END
             ]::text[],
             ', '
         ),
@@ -162,4 +182,3 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
-JOIN deduped d ON d.plan_id = c.plan_id

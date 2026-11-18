@@ -130,19 +130,37 @@ cleansed AS (
         created_at                                                        AS raw_created_at,
 
         _dlt_load_id                                                      AS src_load_id,
-        {{ dlt_load_timestamp() }}                                        AS loaded_at
+        {{ dlt_load_timestamp() }}                                        AS loaded_at,
+
+        dup_count_in_load
 
     FROM deduped
 
 )
 
--- dup_count_in_load is deliberately NOT carried through `cleansed` and then
--- dropped again: Postgres has no `SELECT * EXCLUDE (col)`, and spelling out
--- the whole column list here just to omit one flag invites a silent typo.
--- Joining back to `deduped` (one surviving row per group_id) keeps the
--- output column set exactly what `c.*` says it is.
+-- dup_count_in_load is carried through `cleansed` and left out of the output
+-- by spelling out the column list -- Postgres has no `SELECT * EXCLUDE`.
+--
+-- This used to be `SELECT c.* ... JOIN deduped d` to avoid the list, but the
+-- planner cannot estimate a filtered CTE (it guesses ~1 row for `deduped`)
+-- and picks a nested loop over two full copies of it: quadratic, which on
+-- stg_billing (~75k rows) ran for many minutes per test. A dropped column
+-- here is not silent either: the dims select `src.*` with
+-- on_schema_change='fail', so a missing column fails the run.
 SELECT
-    c.*,
+    c.group_id,
+    c.group_name,
+    c.group_type,
+    c.sic_code,
+    c.state,
+    c.effective_date,
+    c.termination_date,
+    c.total_employees,
+    c.broker_id,
+    c.is_active,
+    c.raw_created_at,
+    c.src_load_id,
+    c.loaded_at,
 
     -- array_to_string skips NULL elements, so non-matching CASEs drop out on
     -- their own -- the Postgres equivalent of ARRAY_CONSTRUCT_COMPACT.
@@ -166,7 +184,7 @@ SELECT
                       AND c.effective_date > CURRENT_DATE         THEN 'future_effective_date' END,
                 CASE WHEN c.termination_date IS NOT NULL
                       AND c.termination_date < c.effective_date   THEN 'termination_before_effective' END,
-                CASE WHEN d.dup_count_in_load > 1                 THEN 'duplicate_group_id_in_load' END
+                CASE WHEN c.dup_count_in_load > 1                 THEN 'duplicate_group_id_in_load' END
             ]::text[],
             ', '
         ),
@@ -194,4 +212,3 @@ SELECT
     END                                                                   AS is_valid
 
 FROM cleansed c
-JOIN deduped d ON d.group_id = c.group_id

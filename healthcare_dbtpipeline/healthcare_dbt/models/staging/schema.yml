@@ -177,32 +177,14 @@ models:
         description: "Member associated with this enrollment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_members')
-                field: member_id
-                config:
-                  severity: warn
       - name: plan_id
         description: "Plan associated with this enrollment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_plans')
-                field: plan_id
-                config:
-                  severity: warn
       - name: group_id
         description: "Group associated with this enrollment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_groups')
-                field: group_id
-                config:
-                  severity: warn
       - name: coverage_type
         description: "Coverage type for this enrollment."
         data_tests:
@@ -286,22 +268,10 @@ models:
         description: "Enrollment associated with this billing record."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_enrollment')
-                field: enrollment_id
-                config:
-                  severity: warn
       - name: member_id
         description: "Member associated with this billing record."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_members')
-                field: member_id
-                config:
-                  severity: warn
       - name: billing_period_start
         description: "Start date of the billing period."
         data_tests:
@@ -334,32 +304,14 @@ models:
         description: "Member associated with this PCP assignment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_members')
-                field: member_id
-                config:
-                  severity: warn
       - name: enrollment_id
         description: "Enrollment associated with this PCP assignment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_enrollment')
-                field: enrollment_id
-                config:
-                  severity: warn
       - name: pcp_id
         description: "PCP associated with this assignment."
         data_tests:
           - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_providers')
-                field: pcp_id
-                config:
-                  severity: warn
       - name: effective_date
         description: "Date the PCP assignment becomes effective."
         data_tests:

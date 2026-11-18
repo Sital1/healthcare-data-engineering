@@ -98,9 +98,12 @@ x-airflow-common:
     HEALTHCARE_PG_USER: healthcare
     HEALTHCARE_PG_PASSWORD: healthcare
     # dlt reads its destination credentials from .dlt/secrets.toml, which is
-    # written for the HOST (localhost:5433). This env var overrides that inside
-    # the container, so one secrets.toml works in both places.
-    DESTINATION__POSTGRES__CREDENTIALS: postgresql://healthcare:healthcare@warehouse:5432/healthcare
+    # written for the HOST (localhost:5433). These env vars override that inside
+    # the container, so one secrets.toml works in both places. They must be
+    # per-field: dlt resolves credentials field by field, so a single DSN var
+    # still loses `port` to the toml's explicit port = 5433 (-> warehouse:5433).
+    DESTINATION__POSTGRES__CREDENTIALS__HOST: warehouse
+    DESTINATION__POSTGRES__CREDENTIALS__PORT: '5432'
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs

@@ -50,7 +50,7 @@ HTTP_TIMEOUT = 15
 
 def _deadline_missed(detail: str) -> None:
     # TODO(4.3b): real downstream notification -- Slack / email / a
-    # "feed_not_ready" flag row in Snowflake the consumers check.
+    # "feed_not_ready" flag row in the warehouse the consumers check.
     log.error(
         "DEADLINE MISSED | %s not ready by %s | %s | notifying downstream: "
         "data not available today.",
