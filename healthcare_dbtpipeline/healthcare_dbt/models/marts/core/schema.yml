@@ -9,6 +9,16 @@ models:
             expression: "member_key <> '-1'"
           config:
             severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "plan_key <> '-1'"
+          config:
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "group_key <> '-1'"
+          config:
+            severity: warn
     columns:
       - name: enrollment_id
         description: "Natural key for the enrollment transaction. Business key, also the incremental unique_key."
@@ -32,17 +42,29 @@ models:
               config:
                 severity: error
       - name: plan_key
-        description: "Resolved via point-in-time join against dim_plan."
+        description: "Resolved via point-in-time join against dim_plan. '-1' = dim_plan's Unknown row: no version of that id covers this row's date (an orphan id, or a date before the plan existed)."
         data_tests:
           - not_null:
               config:
-                severity: warn
+                severity: error
+          - relationships:
+              arguments:
+                to: ref('dim_plan')
+                field: plan_key
+              config:
+                severity: error
       - name: group_key
-        description: "Resolved via point-in-time join against dim_group."
+        description: "Resolved via point-in-time join against dim_group. '-1' = dim_group's Unknown row: no version of that id covers this row's date (an orphan id, or a date before the group existed)."
         data_tests:
           - not_null:
               config:
-                severity: warn
+                severity: error
+          - relationships:
+              arguments:
+                to: ref('dim_group')
+                field: group_key
+              config:
+                severity: error
 
   - name: fact_pcp_assignment
     description: "PCP assignment fact table. Incremental upsert, no SCD2/bitemporal — one row per assignment transaction."
@@ -52,6 +74,11 @@ models:
       - dbt_utils.expression_is_true:
           arguments:
             expression: "member_key <> '-1'"
+          config:
+            severity: warn
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "provider_key <> '-1'"
           config:
             severity: warn
     columns:
@@ -77,9 +104,15 @@ models:
               config:
                 severity: error
       - name: provider_key
-        description: "Resolved via point-in-time join against dim_provider. NULL means the join failed to resolve — either an orphan pcp_id (flagged in stg_pcp_assignment's dq_issues) or a provider whose dimension history doesn't cover this assignment's effective_date."
+        description: "Resolved via point-in-time join against dim_provider. '-1' = dim_provider's Unknown row: no version of that id covers this row's date (an orphan id, or a date before the provider existed)."
         data_tests:
           - not_null:
+              config:
+                severity: error
+          - relationships:
+              arguments:
+                to: ref('dim_provider')
+                field: provider_key
               config:
                 severity: error
 

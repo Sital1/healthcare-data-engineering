@@ -58,18 +58,24 @@ WHERE dm.member_id = f.member_id
 {%- endset -%}
 
 
-{#- ---------- pre-hook: no NULL member keys ----------
-    Rows that still have no matching member after the re-point above point at
-    dim_member's Unknown row ('-1') instead of NULL. New rows already get '-1'
-    from the COALESCE in the main query; this covers rows loaded before the
-    Unknown row existed, so no full refresh is needed to switch over. -#}
+{#- ---------- pre-hook: no NULL dimension keys ----------
+    Rows that still have no matching dimension row (after the member re-point
+    above) point at that dimension's Unknown row ('-1') instead of NULL.
+    New rows already get '-1' from the COALESCEs in the main query; this
+    covers rows loaded before the Unknown rows existed, so no full refresh is
+    needed to switch over. Only member_key has a re-point hook: the facts do
+    not store plan_id / group_id / pcp_id, so a row on '-1' for those keys
+    stays there (fine while plans, groups and providers are reference data
+    that load before the facts). -#}
 {%- set hook_unknown_member -%}
 {% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }}
 SET
-    member_key     = '-1',
+    member_key     = COALESCE(member_key, '-1'),
+    provider_key   = COALESCE(provider_key, '-1'),
     dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
 WHERE member_key IS NULL
+   OR provider_key IS NULL
 {% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
@@ -130,7 +136,7 @@ SELECT
 
     src.member_id,
     COALESCE(dm.member_key, '-1')  AS member_key,   -- '-1' = dim_member's Unknown row
-    dp.provider_key,
+    COALESCE(dp.provider_key, '-1') AS provider_key, -- '-1' = dim_provider's Unknown row
 
     -- Degenerate dimension -- carried reference, not a resolved join.
     src.enrollment_id,

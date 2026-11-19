@@ -267,3 +267,45 @@ FROM {{ ref('stg_plans') }} AS src
 WHERE src.is_valid = TRUE
 
 {% endif %}
+
+-- The Unknown row (plan_key '-1'). Fact rows whose plan_id has no version here
+-- point at it instead of carrying a NULL key, so an INNER JOIN never silently
+-- drops them and totals still reconcile. Part of the model's own output, so a
+-- full refresh writes it. Incremental runs use delete+insert on plan_key,
+-- which would insert it again every run, so there it is emitted only if it is
+-- not in the table yet. Exclude it when counting: WHERE plan_key <> '-1'.
+UNION ALL
+
+SELECT
+    '-1'      AS plan_key,
+    'UNKNOWN' AS plan_id,
+
+    'Unknown' AS plan_name,
+    'Unknown' AS metal_tier,
+    NULL      AS network_id,
+    NULL      AS formulary_id,
+    NULL      AS individual_deductible,
+    NULL      AS family_deductible,
+    NULL      AS individual_oop_max,
+    NULL      AS family_oop_max,
+    NULL      AS pcp_copay,
+    NULL      AS specialist_copay,
+    NULL      AS effective_date,
+    NULL      AS termination_date,
+    NULL      AS rx_bin,
+    NULL      AS rx_pcn,
+    'Unknown' AS plan_type,
+    NULL      AS hios_plan_id,
+
+    NULL      AS attr_hash,
+    NULL      AS scd1_hash,
+
+    TIMESTAMPTZ '1900-01-01T00:00:00Z' AS scd_valid_from,
+    NULL                               AS scd_valid_to,
+    'unknown'                          AS valid_from_source,
+    '0'                                AS src_load_id,
+    {{ run_ts }}                         AS dbt_updated_at
+
+{% if is_incremental() %}
+WHERE NOT EXISTS (SELECT 1 FROM {{ this }} WHERE plan_key = '-1')
+{% endif %}

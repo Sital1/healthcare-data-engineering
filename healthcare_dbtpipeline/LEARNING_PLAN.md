@@ -376,11 +376,10 @@ Build and test each of these explicitly:
 
 ---
 
-## Late-Arriving Data Process (A and B decided 2026-11-18; C still open)
+## Late-Arriving Data Process (A and B decided and built 2026-11-18; C still open)
 
 Added 2026-11-17. Two different problems share the "late-arriving" name and
-need separate answers. A: decided, built for dim_member (other dims next).
-B: decided and built. C: open.
+need separate answers. A and B: decided and built. C: open.
 
 ### A. Fact arrives before (or without) its dimension row — DECIDED 2026-11-18: Unknown row per dimension
 
@@ -424,11 +423,28 @@ special rows per dimension are added later.
   NULL keys; 82 / 1046 / 60 rows on `-1`; `INNER JOIN` totals equal the raw
   totals) plus a temp-table simulation of a `-1` row being re-pointed.
 
-**Step 2 — TODO:** Unknown rows in `dim_provider`, `dim_plan`, `dim_group`
-(their older close-and-append logic needs an "only if missing" guard on
-incremental runs), plus `COALESCE` and the same tests for `provider_key`,
-`plan_key`, `group_key`. Until then `provider_key` (40 `PCP_INVALID_*`) is the
-only `test_core` error.
+**Step 1 verified 2026-11-18:** one `-1` row; 0 NULL member keys; 82 / 1046
+/ 60 rows on `-1`; an `INNER JOIN` keeps all 75,044 billing rows and the full
+premium total. The rows on `-1` are 25 `MBR_ORPHAN_*` members (493 fact rows)
+and **30 members that exist in raw but are excluded from `dim_member` as
+invalid** (birth date in the future or before 1900; 695 fact rows). Open
+question: should a structurally invalid member be hidden from the dimension
+(today), or kept with a flag so their facts resolve?
+
+**Step 2 — BUILT 2026-11-18:** `dim_provider`, `dim_plan`, `dim_group` each
+`UNION ALL` an Unknown row (`'-1'` / `'UNKNOWN'`, name columns `'Unknown'`,
+everything else NULL, `valid_from_source = 'unknown'`). Their older
+close-and-append logic uses `delete+insert` on the surrogate key, so on
+incremental runs the row is emitted only `WHERE NOT EXISTS` (first run
+inserted 1 per dim, a re-run inserted 0). Facts: `COALESCE` on `plan_key`,
+`group_key`, `provider_key`; the NULL-backfill pre-hook covers all keys.
+Tests: same `not_null` + `relationships` (error) + `<> '-1'` (warn) pattern.
+**Result: `test_core` has 0 errors for the first time** (PASS 19, WARN 6):
+member 82/1046/60, provider 40 (`PCP_INVALID_*`), plan 2545 and group 1991
+(the generator's enrollment-before-plan/group-effective-date mismatch).
+Limitation: only `member_key` has a re-point hook (facts store `member_id` but
+not `plan_id`/`group_id`/`pcp_id`), so a fact on `-1` for those keys stays
+there; acceptable while plans, groups and providers load before the facts.
 
 **Possible later:** an end-to-end "early fact" scenario (fact for a brand-new
 member in one load, the member in a later one) to watch a `-1` row heal

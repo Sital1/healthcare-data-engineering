@@ -236,3 +236,38 @@ FROM {{ ref('stg_providers') }} AS src
 WHERE src.is_valid = TRUE
 
 {% endif %}
+
+-- The Unknown row (provider_key '-1'). Fact rows whose pcp_id has no version here
+-- point at it instead of carrying a NULL key, so an INNER JOIN never silently
+-- drops them and totals still reconcile. Part of the model's own output, so a
+-- full refresh writes it. Incremental runs use delete+insert on provider_key,
+-- which would insert it again every run, so there it is emitted only if it is
+-- not in the table yet. Exclude it when counting: WHERE provider_key <> '-1'.
+UNION ALL
+
+SELECT
+    '-1'      AS provider_key,
+    'UNKNOWN' AS pcp_id,
+
+    NULL      AS npi,
+    'Unknown' AS first_name,
+    'Unknown' AS last_name,
+    'Unknown' AS specialty,
+    'Unknown' AS group_practice,
+    NULL      AS address,
+    NULL      AS state,
+    NULL      AS panel_capacity,
+    NULL      AS accepting_new_patients,
+
+    NULL      AS attr_hash,
+    NULL      AS scd1_hash,
+
+    TIMESTAMPTZ '1900-01-01T00:00:00Z' AS scd_valid_from,
+    NULL                               AS scd_valid_to,
+    'unknown'                          AS valid_from_source,
+    '0'                                AS src_load_id,
+    {{ run_ts }}                         AS dbt_updated_at
+
+{% if is_incremental() %}
+WHERE NOT EXISTS (SELECT 1 FROM {{ this }} WHERE provider_key = '-1')
+{% endif %}

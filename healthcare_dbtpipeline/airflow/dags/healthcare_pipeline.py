@@ -40,7 +40,14 @@ log = logging.getLogger(__name__)
 # dbt lives in its own virtualenv (see airflow/Dockerfile) -- never a bare `dbt`.
 DBT = "/home/airflow/dbt_venv/bin/dbt"
 # Bind-mounted from the host (see airflow/docker-compose.yaml volumes).
-DBT_DIRS = "--project-dir /opt/airflow/dbt --profiles-dir /home/airflow/.dbt"
+DBT_DIRS = (
+    "--project-dir /opt/airflow/dbt --profiles-dir /home/airflow/.dbt "
+    # One dbt log per task per run, next to Airflow's own logs (airflow/logs on
+    # the host): logs/dbt/<run_id>/<task_id>/dbt.log holds every SQL statement
+    # that task sent (hooks, temp table, delete, insert, commit). The shared
+    # healthcare_dbt/logs/dbt.log mixes every run and rotates at 10 MB.
+    "--log-path /opt/airflow/logs/dbt/{{ run_id }}/{{ ti.task_id }}"
+)
 
 # The ingest package + its own venv (see airflow/Dockerfile, docker-compose.yaml).
 # cwd=/opt/airflow so dlt / postgres_io find /opt/airflow/.dlt/secrets.toml.

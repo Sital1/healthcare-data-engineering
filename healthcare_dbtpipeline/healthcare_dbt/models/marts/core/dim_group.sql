@@ -265,3 +265,37 @@ FROM {{ ref('stg_groups') }} AS src
 WHERE src.is_valid = TRUE
 
 {% endif %}
+
+-- The Unknown row (group_key '-1'). Fact rows whose group_id has no version here
+-- point at it instead of carrying a NULL key, so an INNER JOIN never silently
+-- drops them and totals still reconcile. Part of the model's own output, so a
+-- full refresh writes it. Incremental runs use delete+insert on group_key,
+-- which would insert it again every run, so there it is emitted only if it is
+-- not in the table yet. Exclude it when counting: WHERE group_key <> '-1'.
+UNION ALL
+
+SELECT
+    '-1'      AS group_key,
+    'UNKNOWN' AS group_id,
+
+    'Unknown' AS group_name,
+    NULL      AS sic_code,
+    NULL      AS state,
+    NULL      AS effective_date,
+    NULL      AS termination_date,
+    NULL      AS total_employees,
+    'Unknown' AS group_type,
+    NULL      AS broker_id,
+
+    NULL      AS attr_hash,
+    NULL      AS scd1_hash,
+
+    TIMESTAMPTZ '1900-01-01T00:00:00Z' AS scd_valid_from,
+    NULL                               AS scd_valid_to,
+    'unknown'                          AS valid_from_source,
+    '0'                                AS src_load_id,
+    {{ run_ts }}                         AS dbt_updated_at
+
+{% if is_incremental() %}
+WHERE NOT EXISTS (SELECT 1 FROM {{ this }} WHERE group_key = '-1')
+{% endif %}
