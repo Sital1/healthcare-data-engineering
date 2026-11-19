@@ -35,6 +35,25 @@ def _latest_committed_load_id() -> str | None:
     return rows[0]["m"] if rows and rows[0]["m"] else None
 
 
+def _target_member_ids(a: argparse.Namespace, scenario) -> list[str] | None:
+    """--member-ids 'MBR1,MBR2' -> ['MBR1', 'MBR2'], or None when not given.
+    Only scenarios that change EXISTING rows (changed_records,
+    late_arriving_record) use it; anything else logs a warning and ignores it."""
+    # Strip stray quotes too: typing "MBR1,MBR2" (with the quotes) into the
+    # Airflow trigger form sends the quote characters as part of the value.
+    raw = (a.member_ids or "").strip().strip("\"'")
+    ids = [m.strip().strip("\"'").strip() for m in raw.split(",")]
+    ids = [m for m in ids if m]
+    if not ids:
+        return None
+    if scenario.n_changed_from != "changed_rows":
+        log.warning("--member-ids is ignored by scenario '%s' (it does not change "
+                    "existing rows)", scenario.name)
+        return None
+    log.info("targeting member_ids %s instead of sampling --changed-rows", ids)
+    return ids
+
+
 def _batch_keys(frames) -> dict[str, list[str]]:
     return {
         t: sorted(df[config.BUSINESS_KEY[t]].astype(str).unique().tolist())
@@ -113,8 +132,10 @@ def cmd_load(a: argparse.Namespace) -> int:
     build_tables = [t for t in scenario.build_tables if t in tables] or scenario.build_tables
     n_new = a.new_rows if scenario.n_new_from == "new_rows" else 0
     n_changed = a.changed_rows if scenario.n_changed_from == "changed_rows" else 0
+    member_ids = _target_member_ids(a, scenario)
 
-    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng)
+    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng,
+                         member_ids=member_ids)
     ctx = Ctx(run_date=run_date, rng=rng, explicit_tables=explicit_tables,
               n_changed=a.changed_rows)
     frames = scenario.fn(frames, base, ctx)
@@ -146,7 +167,8 @@ def cmd_build_batch(a: argparse.Namespace) -> int:
     build_tables = [t for t in scenario.build_tables if t in tables] or scenario.build_tables
     n_new = a.new_rows if scenario.n_new_from == "new_rows" else 0
     n_changed = a.changed_rows if scenario.n_changed_from == "changed_rows" else 0
-    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng)
+    frames = build_batch(base, build_tables, n_new, n_changed, run_date, rng,
+                         member_ids=_target_member_ids(a, scenario))
     frames = scenario.fn(frames, base,
                          Ctx(run_date=run_date, rng=rng, explicit_tables=explicit_tables,
                              n_changed=a.changed_rows))
@@ -183,6 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--scenario", default="baseline")
         sp.add_argument("--new-rows", type=int, default=20)
         sp.add_argument("--changed-rows", type=int, default=5)
+        sp.add_argument("--member-ids", default="",
+                        help="comma-separated member_ids to change instead of sampling "
+                             "--changed-rows (changed_records / late_arriving_record)")
         sp.add_argument("--run-date")
 
     sp = sub.add_parser("load", help="build (optional) + load a batch")

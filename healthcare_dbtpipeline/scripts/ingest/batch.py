@@ -205,10 +205,20 @@ def build_batch(
     n_changed: int,
     run_date: date,
     rng: random.Random,
+    member_ids: list[str] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Generic builder. `tables` = which tables get NEW/CHANGED rows.
     Scenarios that need something else (duplicate_records) ignore the result and
-    build from `base` in their own fn."""
+    build from `base` in their own fn.
+
+    CHANGED rows come from `base` in one of two ways:
+      member_ids given -> exactly those members' rows (one members row each;
+                          every enrollment etc. they have). n_changed is ignored.
+                          Lets two scenarios hit the SAME members, e.g.
+                          changed_records then late_arriving_record.
+      otherwise        -> n_changed rows sampled per table, seeded by run date
+                          (same run date + same n_changed = same rows).
+    """
     out: dict[str, pd.DataFrame] = {}
     new_member_ids: list[str] = []
 
@@ -234,7 +244,22 @@ def build_batch(
     if n_new and "pcp_assignment" in tables and "enrollment" in out:
         out["pcp_assignment"] = _new_pcp_assignment(base, out["enrollment"], run_date, rng, seq)
 
-    if n_changed:
+    if member_ids:
+        for t in tables:
+            if "member_id" not in base[t].columns:
+                raise ValueError(f"--member-ids cannot target table '{t}' (it has no member_id)")
+            rows = base[t][base[t]["member_id"].isin(member_ids)]
+            if t == "members":
+                # base members has seeded exact duplicates; one row per member
+                rows = rows.drop_duplicates("member_id", keep="last")
+                missing = sorted(set(member_ids) - set(rows["member_id"]))
+                if missing:
+                    # base = the parquet files, so members created by new_rows
+                    # (MBR99...) exist only in raw and cannot be targeted here
+                    raise ValueError(f"member_ids not in the base member data: {missing}")
+            rows = rows.copy()
+            out[t] = pd.concat([out[t], rows], ignore_index=True) if t in out else rows
+    elif n_changed:
         for t in tables:
             sample = base[t].sample(min(n_changed, len(base[t])),
                                     random_state=rng.randint(0, 1 << 30)).copy()

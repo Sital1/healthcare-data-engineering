@@ -8,18 +8,24 @@
 -- How "this run" is identified: every dim/fact row carries dbt_updated_at,
 -- the start time of the dbt run that last wrote it, and etl_control.last_run_at
 -- holds each model's most recent run time. Rows where the two match were
--- written by the last run. (Relies on macros/run_started_ts.sql -- before the
--- 2026-11-17 fix the hooks stamped a frozen timestamp and this did not work.)
+-- written by the last run.
+--
+-- dim_member (rebuilt 2026-11-18): each run DELETES and REBUILDS every version
+-- of each member in the batch, from that member's full history. So for
+-- dim_member, "written by the last run" = ALL versions of the members the
+-- batch touched, changed or not. What actually changed is read from each
+-- version's src_load_id (the newest load that contributed to it). Versions
+-- are DATE-grain with an INCLUSIVE valid_to (the next version starts
+-- valid_to + 1); valid_to NULL = current.
 --
 -- Sections
---   0. Did dbt_core actually run?           4. dim_member: rows touched
---   1. Raw: loads and what the last one     5. New members end to end
---      landed                               6. Fact rows written this run
---   2. Summary: rows touched per model      7. Unresolved keys this run
---   3. dim_member: kind of change           8. History sanity check
---                                           9. Before / after for changed rows
---                                          10. Duplicate records scenario
---                                          11. Invalid status code scenario
+--   0. Did dbt_core actually run?           6. Fact rows written this run
+--   1. Raw: loads and what the last one     7. Unresolved keys this run
+--      landed                               8. dim_member timeline sanity check
+--   2. Summary: rows written per model      9. Versions / before-after
+--   3. dim_member: members the run touched 10. Duplicate records scenario
+--   4. dim_member: their versions          11. Invalid status code scenario
+--   5. New members end to end              12. Late-arriving record scenario
 -- =============================================================================
 
 
@@ -105,35 +111,61 @@ from dbt_ssitoula.fact_pcp_assignment t join r on r.model_name = 'fact_pcp_assig
 
 
 -- -----------------------------------------------------------------------------
--- 3. dim_member: what kind of change each touched row is
---   new member      -> first version of a member_id never seen before
---   closed          -> old version ended by this run (SCD2 change)
---   new version     -> replacement for a version closed in this run
---   updated in place-> SCD1 overwrite (demographics), no new version
+-- 3. dim_member: the members the last run touched, and what kind of change
+--   new member    -> the member has no raw rows before the newest load
+--   late arrival  -> the newest load delivered a version dated BEFORE a version
+--                    that was already loaded (out-of-order change), or dated
+--                    more than 1 day before it was loaded (backdated)
+--   change        -> anything else the newest load delivered (SCD2 or SCD1)
+--   untouched-version rows of these members are rewritten too but unchanged
 -- -----------------------------------------------------------------------------
-with r as (select last_run_at as ts from dbt_ssitoula.etl_control where model_name = 'dim_member'),
-t as (select d.* from dbt_ssitoula.dim_member d, r where d.dbt_updated_at = r.ts)
-select case
-         when t.valid_to is not null then '2 closed (old version)'
-         when exists (select 1 from t t2 where t2.member_id = t.member_id and t2.valid_to is not null)
-              then '3 new version (SCD2 change)'
-         when (select count(*) from dbt_ssitoula.dim_member a where a.member_id = t.member_id) = 1
-              then '1 new member'
-         else '4 updated in place (SCD1)'
-       end as change,
-       count(*) as rows
-from t
+with r as (select last_run_at as ts, last_load_id as lid
+           from dbt_ssitoula.etl_control where model_name = 'dim_member'),
+v as (
+    select d.*,
+           lead(d.src_load_id) over (partition by d.member_id order by d.valid_from) as next_version_load,
+           to_timestamp(split_part(d.src_load_id, '.', 1)::numeric)::date              as loaded_on
+    from dbt_ssitoula.dim_member d, r
+    where d.member_id in (select member_id from dbt_ssitoula.dim_member, r
+                          where dbt_updated_at = r.ts)
+),
+per_member as (
+    select v.member_id,
+           count(*)                                              as versions,
+           count(*) filter (where v.src_load_id = r.lid)         as versions_from_newest_load,
+           bool_or(v.src_load_id = r.lid
+                   and (v.src_load_id > v.next_version_load
+                        or (v.valid_from > date '1900-01-01' and v.loaded_on - v.valid_from > 1)))
+                                                                 as has_late_arrival,
+           not exists (select 1 from raw.members x
+                       where x.member_id = v.member_id and x._dlt_load_id < r.lid) as is_new_member
+    from v, r
+    group by v.member_id, r.lid
+)
+select case when is_new_member            then '1 new member'
+            when has_late_arrival         then '2 late arrival'
+            when versions_from_newest_load > 0 then '3 change'
+            else '4 rewritten, nothing new' end as change,
+       count(*)      as members,
+       sum(versions) as versions
+from per_member
 group by 1
 order by 1;
 
 
 -- -----------------------------------------------------------------------------
--- 4. dim_member: the rows the last run touched
+-- 4. dim_member: every version of the members the last run touched
+-- from_newest_load = true marks versions the newest load delivered or changed.
 -- -----------------------------------------------------------------------------
-with r as (select last_run_at as ts from dbt_ssitoula.etl_control where model_name = 'dim_member')
-select d.member_id, d.member_key, d.first_name, d.last_name,
-       d.address_line1, d.city, d.state, d.zip_code,
-       d.valid_from, d.valid_to, d.system_valid_from, d.system_valid_to, d.src_load_id
+with r as (select last_run_at as ts, last_load_id as lid
+           from dbt_ssitoula.etl_control where model_name = 'dim_member')
+select d.member_id,
+       row_number() over (partition by d.member_id order by d.valid_from) as version,
+       d.first_name, d.last_name, d.address_line1, d.city, d.state, d.zip_code,
+       d.valid_from, d.valid_to,
+       d.src_load_id = r.lid                                              as from_newest_load,
+       to_timestamp(split_part(d.src_load_id, '.', 1)::numeric)           as loaded_at,
+       d.member_key
 from dbt_ssitoula.dim_member d, r
 where d.dbt_updated_at = r.ts
 order by d.member_id, d.valid_from;
@@ -143,17 +175,18 @@ order by d.member_id, d.valid_from;
 -- 5. New members end to end (best view for the new_rows scenario)
 -- One row per new member's enrollment, with how many billing / PCP rows link
 -- to that member and whether the plan/group keys resolved. Expect each
--- new_rows member to show 1 enrollment, 3 billing rows, 1 PCP row.
--- A 0 here with rows in section 6 means the fact's member_key did not resolve
--- (see section 7).
+-- new_rows member to show 1 version (valid_from 1900-01-01), 1 enrollment,
+-- 3 billing rows, 1 PCP row. A 0 here with rows in section 6 means the
+-- fact's member_key did not resolve (see section 7).
 -- -----------------------------------------------------------------------------
-with r as (select last_run_at as ts from dbt_ssitoula.etl_control where model_name = 'dim_member'),
+with r as (select last_run_at as ts, last_load_id as lid
+           from dbt_ssitoula.etl_control where model_name = 'dim_member'),
 new_m as (
     select d.*
     from dbt_ssitoula.dim_member d, r
-    where d.system_valid_from = r.ts
-      and not exists (select 1 from dbt_ssitoula.dim_member o
-                      where o.member_id = d.member_id and o.member_key <> d.member_key)
+    where d.dbt_updated_at = r.ts
+      and not exists (select 1 from raw.members x
+                      where x.member_id = d.member_id and x._dlt_load_id < r.lid)
 )
 select m.member_id, m.first_name, m.last_name, m.state, m.valid_from,
        e.enrollment_id, e.coverage_type, e.effective_date,
@@ -264,44 +297,55 @@ from dbt_ssitoula.fact_pcp_assignment f join r on r.model_name = 'fact_pcp_assig
 
 
 -- -----------------------------------------------------------------------------
--- 8. History sanity check (whole dim_member, not just the last run)
--- Should return nothing. Rows here mean an inverted interval or a member with
--- two open versions -- the late-arriving-record symptom.
+-- 8. dim_member timeline sanity check (whole table, not just the last run)
+-- Should return nothing. Each version must start the day after the previous
+-- one ends (inclusive valid_to), never end before it starts, and every member
+-- must have exactly one open version (valid_to NULL) -- the last one.
 -- -----------------------------------------------------------------------------
-select member_id, member_key, valid_from, valid_to, system_valid_from, system_valid_to
-from dbt_ssitoula.dim_member
-where valid_to < valid_from
-   or system_valid_to < system_valid_from
-   or member_id in (select member_id from dbt_ssitoula.dim_member
-                    where valid_to is null
-                    group by member_id having count(*) > 1)
+select *
+from (
+    select member_id, member_key, valid_from, valid_to,
+           lead(valid_from) over (partition by member_id order by valid_from)          as next_valid_from,
+           count(*) filter (where valid_to is null) over (partition by member_id)       as open_versions,
+           case
+               when valid_to < valid_from                                   then 'inverted interval'
+               when lead(valid_from) over (partition by member_id order by valid_from) is not null
+                and lead(valid_from) over (partition by member_id order by valid_from) <> valid_to + 1
+                                                                            then 'gap or overlap with next version'
+               when lead(valid_from) over (partition by member_id order by valid_from) is null
+                and valid_to is not null                                    then 'last version is closed'
+           end as problem
+    from dbt_ssitoula.dim_member
+) t
+where problem is not null or open_versions <> 1
 order by member_id, valid_from;
 
 
 -- -----------------------------------------------------------------------------
--- 9a. dim_member: every version of each member the last run changed
--- (best view for changed_records / late_arriving_record)
--- Members with a version closed by the last run, all their versions in order.
--- Expect per member: v1 closed (valid_to = when the change happened) and v2
--- open (valid_to NULL) starting exactly where v1 ends. version_status tells
--- which is which.
+-- 9a. dim_member: every version of the members whose timeline the newest
+-- load changed (best view for changed_records / late_arriving_record)
+-- Members with at least one version delivered by the newest load, all their
+-- versions in business-date order. Expect each version to start the day after
+-- the previous one ends; the last one is current.
 -- -----------------------------------------------------------------------------
-with r as (select last_run_at as ts from dbt_ssitoula.etl_control where model_name = 'dim_member'),
+with r as (select last_run_at as ts, last_load_id as lid
+           from dbt_ssitoula.etl_control where model_name = 'dim_member'),
 changed as (
     select distinct d.member_id
     from dbt_ssitoula.dim_member d, r
     where d.dbt_updated_at = r.ts
-      and d.valid_to is not null
+      and d.src_load_id = r.lid
 )
 select d.member_id,
        row_number() over (partition by d.member_id order by d.valid_from) as version,
        case when d.valid_to is null then 'current' else 'closed' end    as version_status,
        d.address_line1, d.city, d.zip_code, d.phone, d.email,
        d.valid_from, d.valid_to,
-       d.system_valid_from, d.system_valid_to,
+       d.src_load_id = r.lid                                              as from_newest_load,
        d.member_key
 from dbt_ssitoula.dim_member d
 join changed c on c.member_id = d.member_id
+cross join r
 order by d.member_id, d.valid_from;
 
 
@@ -561,3 +605,84 @@ from dbt_ssitoula.fact_enrollment f
 left join dbt_ssitoula.dim_member m on m.member_key = f.member_key
 where f.coverage_type not in ('Commercial', 'Medicare Advantage', 'Medicaid', 'COBRA')
 order by f.enrollment_id;
+
+-- =============================================================================
+-- 12. Late-arriving record scenario
+-- {"scenario": "late_arriving_record", "changed_rows": 5} sends N existing
+-- members with an address change (Corrected ..., Rivertown, 54321) whose
+-- updated_at is backdated 30 days. What should happen:
+--   raw      -> N member rows in the latest load, updated_at = run date - 30d
+--   staging  -> stg_members carries each of those members' FULL history
+--   dim      -> each member's timeline is rebuilt by business date: the
+--               correction becomes a version starting run date - 30d, slotted
+--               BEFORE any newer version already loaded (e.g. a Newtown change
+--               from changed_records), never after it
+--   facts    -> unchanged by this scenario (members only)
+-- =============================================================================
+
+
+-- -----------------------------------------------------------------------------
+-- 12a. Raw: what the late load sent, and how late each row is
+-- days_late = load date - business date of the change.
+-- -----------------------------------------------------------------------------
+with l as (select max(load_id) as lid from raw._dlt_loads where status = 0)
+select x.member_id, x.address_line1, x.city, x.zip_code,
+       (x.updated_at at time zone 'America/Chicago')::date               as changed_on,
+       to_timestamp(split_part(x._dlt_load_id, '.', 1)::numeric)::date   as loaded_on,
+       to_timestamp(split_part(x._dlt_load_id, '.', 1)::numeric)::date
+         - (x.updated_at at time zone 'America/Chicago')::date           as days_late
+from raw.members x, l
+where x._dlt_load_id = l.lid
+order by x.member_id;
+
+
+-- -----------------------------------------------------------------------------
+-- 12b. dim_member: the full timeline of each member the late load touched
+-- arrival_order = the order the versions were LOADED (1 = loaded first).
+-- Rows are sorted by business date, so a late version shows up with a higher
+-- arrival_order than the version after it: that is the out-of-order case, and
+-- the timeline should still be continuous (sanity column = 'ok').
+-- -----------------------------------------------------------------------------
+with l as (select max(load_id) as lid from raw._dlt_loads where status = 0),
+late_members as (
+    select distinct x.member_id
+    from raw.members x, l
+    where x._dlt_load_id = l.lid
+)
+select d.member_id,
+       row_number() over (partition by d.member_id order by d.valid_from)  as version,
+       dense_rank() over (partition by d.member_id order by d.src_load_id) as arrival_order,
+       d.address_line1, d.city, d.zip_code,
+       d.valid_from, d.valid_to,
+       case when d.valid_to is null then 'current' else 'closed' end      as version_status,
+       to_timestamp(split_part(d.src_load_id, '.', 1)::numeric)            as loaded_at,
+       case
+           when lead(d.valid_from) over (partition by d.member_id order by d.valid_from) is null
+                then case when d.valid_to is null then 'ok' else 'last version closed!' end
+           when lead(d.valid_from) over (partition by d.member_id order by d.valid_from) = d.valid_to + 1
+                then 'ok'
+           else 'GAP/OVERLAP!'
+       end                                                                 as sanity
+from dbt_ssitoula.dim_member d
+join late_members m using (member_id)
+order by d.member_id, d.valid_from;
+
+
+-- -----------------------------------------------------------------------------
+-- 12c. Out-of-order members only: versions that arrived AFTER a version dated
+-- later than them. These are the cases the old close-and-append dim_member
+-- corrupted (inverted / overlapping intervals). Empty = the late changes all
+-- landed at the end of their member's timeline (plain backdated changes).
+-- -----------------------------------------------------------------------------
+select member_id, valid_from, valid_to, city,
+       src_load_id                                          as this_version_load,
+       next_version_load,
+       next_valid_from                                       as next_version_starts
+from (
+    select d.*,
+           lead(d.src_load_id) over (partition by d.member_id order by d.valid_from) as next_version_load,
+           lead(d.valid_from)  over (partition by d.member_id order by d.valid_from) as next_valid_from
+    from dbt_ssitoula.dim_member d
+) t
+where src_load_id > next_version_load
+order by member_id, valid_from;

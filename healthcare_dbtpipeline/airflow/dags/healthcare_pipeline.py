@@ -111,6 +111,13 @@ params = {
                     description="'all' or a csv subset, e.g. 'members,enrollment'."),
     "new_rows": Param(20, type="integer", minimum=0),
     "changed_rows": Param(5, type="integer", minimum=0),
+    "member_ids": Param(
+        "", type="string",
+        description="Comma-separated member_ids for changed_records / "
+                    "late_arriving_record, e.g. 'MBR0000247,MBR0000940'. Overrides "
+                    "changed_rows so two runs can target the SAME members. Base "
+                    "members only (not new_rows MBR99...). Empty = sample.",
+    ),
     "source": Param("parquet", type="string", enum=["parquet", "api"],
                     description="'api' lands in Phase B (api-mock not built yet)."),
 }
@@ -147,6 +154,7 @@ with DAG(
             "--mode {{ params.mode }} --scenario {{ params.scenario }} "
             "--tables {{ params.tables }} --source {{ params.source }} "
             "--new-rows {{ params.new_rows }} --changed-rows {{ params.changed_rows }} "
+            "--member-ids '{{ params.member_ids }}' "
             "--run-date {{ ds }} --emit-load-id | tail -n1"
         ),
     )

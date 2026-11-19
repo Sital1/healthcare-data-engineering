@@ -216,6 +216,16 @@
 
 **Siblings built the same session, simpler variant:** `dim_group`, `dim_plan`, `dim_provider` follow the identical hand-rolled pre_hook/post_hook mechanism, but are **not bitemporal** — none of GROUPS/PLANS/PCP_REFERENCE has an `updated_at` signal, so there's only one time pair (`scd_valid_from`/`scd_valid_to`), plus a `valid_from_source` column (`'effective_date'` | `'load_time'` | `'sentinel'`) recording whether that row's start date is a real business signal or a fallback. `dim_group`/`dim_plan` seed `scd_valid_from` from `LEAST(effective_date, loaded_at)` on a row's first version (clamped so a future-dated `effective_date` can't invert the interval); `dim_provider` has no `effective_date` at all, so it uses the plain sentinel like `dim_member` does.
 
+**REDESIGNED 2026-11-18 (supersedes the build steps above).** The close-and-append design could not handle a late, backdated change: both pre-hooks only ever touched the *current* version, so a change dated before the current version produced an inverted interval and an overlap (see "Late-Arriving Data", section B). `dim_member` now **rebuilds each affected member's timeline from their full history, ordered by business date**:
+- `stg_members` returns the **full history** of every member with an unprocessed change (`batch_members` → `history` across all loads → one row per member per `updated_at`), plus `raw_updated_date`.
+- `dim_member` is a CTE chain: `daily` (last change per day) → `LAG` flags a new version when `attr_hash` changes → running `SUM(...) ROWS UNBOUNDED PRECEDING` numbers the versions ("gaps and islands") → `DISTINCT ON` keeps each version's first day → `valid_to = LEAD(valid_from) - 1`.
+- **Replace, not supersede:** `delete+insert` with `unique_key='member_id'`, no pre-hooks. `system_valid_from`/`system_valid_to` and `scd1_hash` dropped; the bitemporal "what did we believe on date X" audit is given up (open question for the instructor, `QUESTIONS_FOR_INSTRUCTOR.md` Q2).
+- **Date-grain, inclusive `valid_to`**; one version per day; `'1900-01-01'` on every member's first version.
+- **SCD1 = the member's latest values (by `updated_at`) on every version** (Kimball: a Type 1 change overwrites all rows of the member).
+- `member_key = MD5(member_id || '|' || valid_from)`, so an unchanged version keeps its key across rebuilds.
+- Facts store `member_id` as a **durable key** next to `member_key` (Kimball type 7) and re-point stale keys in a pre-hook.
+- Verified: `MBR0000001` → Savannah 1900-01-01..2026-10-19, Rivertown (arrived last) 2026-10-20..2026-11-18, Newtown 2026-11-19..current.
+
 ---
 
 ### Step 2.9 — Seeds
@@ -350,7 +360,7 @@ Build and test each of these explicitly:
 | Missing raw file | Delete parquet before ingest task | DAG fails on `ingest_raw`, retries 3x, sends alert |
 | Duplicate records | Double-insert raw rows | dbt `unique` test fails, DAG stops before marts |
 | Invalid status code | Insert `coverage_type = 'INVALID'` | `accepted_values` test fails with clear message |
-| Late-arriving record | Insert a row with `effective_date` 30 days ago | Incremental model picks it up on next run |
+| Late-arriving record | Insert a row with `effective_date` 30 days ago | Incremental model picks it up on next run. **Built 2026-11-18:** `dim_member` rebuilds the member's timeline by business date, so the late version slots in before newer ones; facts re-point. Test with the `member_ids` param (see "Late-Arriving Data Process", B) |
 | Backfill after bug fix | Fix a transform bug, re-run historical dates | Correct results replace incorrect ones idempotently |
 
 ---
@@ -366,11 +376,10 @@ Build and test each of these explicitly:
 
 ---
 
-## Open: Late-Arriving Data Process (revisit later — nothing decided)
+## Late-Arriving Data Process (B decided and built 2026-11-18; A and C still open)
 
-Added 2026-11-17. Notes for designing a deliberate process; no approach below
-is chosen yet. Two different problems share the "late-arriving" name and need
-separate answers.
+Added 2026-11-17. Two different problems share the "late-arriving" name and
+need separate answers. Section B is now decided and built; A and C are open.
 
 ### A. Fact arrives before (or without) its dimension row
 
@@ -400,8 +409,12 @@ Questions to answer whichever option is picked:
 
 - **Re-resolving keys.** Facts are upserts keyed on the business id and only
   reprocess when the fact row itself changes. Something has to revisit
-  NULL/placeholder keys after the dimension catches up. A separate step? A
-  `where member_key is null or member_key = '-1'` pass in the fact model?
+  NULL/placeholder keys after the dimension catches up. *Partly answered
+  2026-11-18:* the facts now store `member_id` and run a re-point pre-hook
+  every run, so a NULL `member_key` is filled in automatically once the
+  member exists in `dim_member` (option 1 now self-heals). A placeholder or
+  inferred row (options 2/3) would need that hook to also replace `-1` / the
+  stub's key.
 - **Late vs. never.** How to tell a genuinely late member from a real orphan
   (the seeded `MBR_ORPHAN_*` / `PCP_INVALID_*` cases)? Time threshold? Source
   confirmation?
@@ -410,16 +423,49 @@ Questions to answer whichever option is picked:
 - **Test severity.** Once handled, should the not_null tests become "count of
   placeholder/inferred keys older than N days" instead?
 
-### B. Dimension change arrives out of order (backdated SCD2 correction)
+### B. Dimension change arrives out of order (backdated SCD2 correction) — DECIDED AND BUILT 2026-11-18
 
-`late_arriving_record` scenario: a member change whose `updated_at` predates
-the current version's `valid_from`. With the guard in `dim_member.sql`
-pre-hook A commented out, this produces inverted intervals
-(`valid_to < valid_from`) and overlapping versions, so fact joins can match two
-versions. With the guard in place, the correction is silently dropped. The
-requirement is that `dim_member` always shows accurate history. Approach
-**undecided**. Also see the "Late-arriving record" row in Phase 5 for the
-related gap: corrections to an already-closed version are not written at all.
+**Problem.** `late_arriving_record`: a member change whose `updated_at`
+predates a version already loaded. The old close-and-append `dim_member`
+produced an inverted interval and an overlap (`MBR0000940`: Newtown
+`valid_from Nov 18 → valid_to Oct 19`, Akron and Rivertown both covering
+Oct 19–Nov 18). With the guard on, the correction was silently dropped.
+
+**Decision: rebuild each affected member's timeline from raw, ordered by
+business date** ("as it really was"), replacing their rows. Alternatives
+considered: guard on (loses the change), patch the timeline in place (too many
+edge cases), forward-only corrections (simple and reproducible, but the
+dimension shows "as known" history; kept as instructor question 2). Design
+details are under Step 2.8 "REDESIGNED". Decisions, all the user's:
+
+| Choice | Picked |
+|---|---|
+| Write mode | replace (`delete+insert` on `member_id`), not supersede |
+| Interval convention | date-grain, inclusive `valid_to` (`= next valid_from - 1`) |
+| First version | `'1900-01-01'` for every member |
+| SCD1 | latest value by `updated_at`, on every version |
+| Key | `MD5(member_id \|\| '\|' \|\| valid_from)` |
+| Staging | one `stg_members` view returning the full history of the batch's members |
+| Facts | store `member_id` (durable key) + re-point pre-hook |
+
+**Test tooling.** Scenario sampling is seeded by the run date (Airflow `ds`,
+UTC) and `changed_rows`, so two scenarios rarely hit the same members. New
+DAG param `member_ids` (→ `--member-ids`) targets exact base members:
+`{"scenario": "changed_records", "member_ids": "MBR0000001,MBR0000002"}` then
+the same with `late_arriving_record`. `run_checks.sql` section 12 shows the
+result (12b: timeline with arrival order + sanity, 12c: out-of-order versions).
+
+**Still to do for B:**
+- Deploy the fact change (new `member_id` column): rewind the 3 fact
+  bookmarks to `'0'`, `dbt run --full-refresh --select fact_enrollment
+  fact_billing fact_pcp_assignment`.
+- Singular test that fails on a gap / overlap / second current version in
+  `dim_member` (the check exists as `run_checks.sql` section 8).
+- Same-day collapse means two changes on one day keep only the last one;
+  revisit if a source ever sends intraday changes that matter.
+- `stg_members` reads all of `raw.members` for the batch's members on every
+  run; fine at this size, revisit (materialize history incrementally) if raw
+  grows large.
 
 ### C. Coverage gap from removing the staging relationships tests
 

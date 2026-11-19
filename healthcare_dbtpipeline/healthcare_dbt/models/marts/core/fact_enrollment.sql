@@ -3,10 +3,12 @@
 
     Unlike every dim built so far, this is a plain upsert: materialized
     incremental, unique_key = enrollment_id, delete+insert.
-    No pre_hooks -- there's no expire/insert dance here, because a fact row
-    represents one transaction, not a slowly-changing entity's history.
-    dbt's own upsert (replace the row for a key that comes back, insert it
-    if it is new) is already the correct semantic.
+    No expire/insert dance here, because a fact row represents one
+    transaction, not a slowly-changing entity's history. dbt's own upsert
+    (replace the row for a key that comes back, insert it if it is new) is
+    already the correct semantic. The one pre-hook only re-points member_key
+    when dim_member has rebuilt a member's timeline (hook_repoint_member);
+    member_id is stored on the row so that lookup can be repeated.
 
     member_key/plan_key/group_key are resolved via point-in-time LEFT JOINs
     against each dimension's valid interval, keyed on effective_date. LEFT,
@@ -40,6 +42,31 @@ COALESCE(
     (SELECT last_load_id FROM {{ target.schema }}.etl_control WHERE model_name = 'fact_enrollment'),
     '0'
 )
+{%- endset -%}
+
+
+{#- ---------- pre-hook: re-point member_key at the right dim_member version ----------
+    dim_member rebuilds a member's whole timeline whenever anything about them
+    changes. A late, backdated change can shorten an existing version (it now
+    ends earlier) or replace one, so a row loaded here earlier can point at a
+    version that no longer covers its effective_date. This looks every row's key up
+    again on its own date and fixes only the rows that disagree; correct rows
+    are not touched. Checks the whole table, so it also heals rows left wrong
+    by an earlier run that failed between dim_member and this model.
+    A NULL key whose member now exists gets filled in the same way; a member
+    that still does not exist (an orphan) has no match and stays NULL.
+    Runs before the batch upsert below, which resolves new rows in its join. -#}
+{%- set hook_repoint_member -%}
+{% raw %}{% if is_incremental() %}{% endraw %}
+UPDATE {{ this }} AS f
+SET
+    member_key     = dm.member_key,
+    dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
+FROM {% raw %}{{ ref('dim_member') }}{% endraw %} AS dm
+WHERE dm.member_id = f.member_id
+  AND f.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, DATE '9999-12-31')
+  AND f.member_key IS DISTINCT FROM dm.member_key
+{% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
 
@@ -80,6 +107,7 @@ WHERE model_name = 'fact_enrollment'
         unique_key       = 'enrollment_id',
         incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
+        pre_hook  = [hook_repoint_member],
         post_hook = [hook_register, hook_watermark]
     )
 }}
@@ -96,6 +124,7 @@ WITH src AS (
 SELECT
     src.enrollment_id,
 
+    src.member_id,
     dm.member_key,
     dp.plan_key,
     dg.group_key,
@@ -127,7 +156,7 @@ FROM src
 -- member: point-in-time match on the dimension's business-time interval
 LEFT JOIN {{ ref('dim_member') }} dm
        ON dm.member_id = src.member_id
-      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, TIMESTAMPTZ '9999-12-31')
+      AND src.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, DATE '9999-12-31')
 
 -- plan: same point-in-time pattern, single-timeline interval
 LEFT JOIN {{ ref('dim_plan') }} dp

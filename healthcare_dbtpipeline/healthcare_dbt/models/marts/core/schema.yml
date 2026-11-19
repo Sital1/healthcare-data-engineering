@@ -7,8 +7,10 @@ models:
         data_tests:
           - not_null
           - unique
+      - name: member_id
+        description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "Resolved via point-in-time join against dim_member. NULL means the join failed to resolve — either an orphan member_id (flagged in stg_enrollment's dq_issues) or a member whose dimension history doesn't cover this enrollment's effective_date."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member. NULL means the join failed to resolve — either an orphan member_id (flagged in stg_enrollment's dq_issues) or a member whose dimension history doesn't cover this enrollment's effective_date."
         data_tests:
           - not_null:
               config:
@@ -34,8 +36,10 @@ models:
         data_tests:
           - not_null
           - unique
+      - name: member_id
+        description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "Resolved via point-in-time join against dim_member."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member."
         data_tests:
           - not_null:
               config:
@@ -55,8 +59,10 @@ models:
         data_tests:
           - not_null
           - unique
+      - name: member_id
+        description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "Resolved via point-in-time join against dim_member, anchored on billing_period_start."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member, anchored on billing_period_start."
         data_tests:
           - not_null:
               config:
