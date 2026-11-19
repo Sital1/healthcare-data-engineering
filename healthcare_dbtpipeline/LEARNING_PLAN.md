@@ -435,6 +435,48 @@ on the facts, not on staging.
 
 ---
 
+## Open: Bad Data That Fails a Test Blocks Everything (revisit later — nothing decided)
+
+Added 2026-11-18, after running the `invalid_status_code` scenario. Questions
+for the instructor are in [QUESTIONS_FOR_INSTRUCTOR.md](QUESTIONS_FOR_INSTRUCTOR.md).
+
+**What happens today:** 5 enrollments with `coverage_type = 'INVALID'` fail
+the error-severity `accepted_values` test, so `test_staging` goes red and
+`dbt_core` never runs. No bookmark moves, the bad rows stay in
+`stg_enrollment`, and **every later run fails at `test_staging` too**,
+including runs carrying only good data. One bad batch halts all loading until
+someone acts.
+
+**Current ways out:**
+1. Mark `test_staging` as success in Airflow. The bad codes load into
+   `fact_enrollment`.
+2. Send a corrected record (same ids, valid code). Staging keeps the newest
+   version and the test passes. No scenario does this yet.
+3. Rebuild from scratch.
+
+**Options to evaluate:**
+
+- **Quarantine / dead-letter table.** Route failing rows to a table with the
+  failure reason, exclude them from the facts, alert, and let the rest of the
+  batch load. Open question: how quarantined rows get re-processed once
+  fixed, and how that fits the bookmark design (the bookmark would move past
+  rows that were never loaded).
+- **Severity policy.** Decide which failures stop everything (missing file,
+  schema change, volume anomaly, conflicting duplicates) and which only warn
+  or quarantine (a bad code on a single row).
+- **Unknown bucket.** Map unrecognized codes to `'Unknown'` and alert instead
+  of failing. Needs a decision on whether that's acceptable for healthcare
+  data.
+- **Catch earlier.** Validate allowed values in `validate_raw` or a
+  contract check at ingestion instead of after the data lands in raw.
+- **Correction scenario.** Add an ingest scenario that re-sends corrected rows
+  for a given load, to exercise way out #2.
+
+Related: the batch-scoped duplicate-halting test (Phase B step 2) raises the
+same "stop vs. flag" question for duplicate rows.
+
+---
+
 ## Deliverables Checklist
 
 - [x] Snowflake + dbt connected and `dbt debug` green

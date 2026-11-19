@@ -1,99 +1,32 @@
 {#-
-    dim_member — bitemporal member dimension
+    dim_member — member dimension
+    SCD2 on identity/contact (new version per change), SCD1 on demographics
+    (latest value on every version).
 
-    SCD2 on identity/contact attributes (new row per change)
-    SCD1 on demographics (overwrite in place, no new version)
+    HOW A RUN WORKS
+    stg_members returns the FULL history (every version) of each member who
+    has an unprocessed change. For those members this model rebuilds the whole
+    timeline from scratch, ordered by BUSINESS date (updated_at), not by
+    arrival, and replaces their rows (delete+insert on member_id). A late,
+    backdated change simply sorts into its place; there is no special case for
+    it, and the same raw data always produces the same timeline.
 
-    stg_members is a VIEW already filtered to loads this model has not yet
-    consumed, so there is no watermark filter anywhere below. Selecting from
-    it means "unprocessed changes". This model owns the bookmark
-    (etl_control.last_load_id for 'dim_member') and advances it only after
-    its rows are written -- so a mid-run failure leaves the batch pending
-    and tomorrow's run picks it up again.
+    VERSIONS ARE DATE-GRAIN, valid_to INCLUSIVE
+      valid_from = first day the version was true ('1900-01-01' for a
+                   member's first version: facts reach back further than the
+                   first recorded change)
+      valid_to   = last day it was true = next version's valid_from - 1
+                   NULL = current version
+    Point-in-time lookups use BETWEEN valid_from AND COALESCE(valid_to, '9999-12-31').
+    Several changes on one day collapse to the last one of that day (a
+    one-day version is the smallest inclusive dates can express).
 
-    ORDER OF OPERATIONS on an incremental run:
-      1. pre-hook A : close SCD2-changed rows (sets valid_to / system_valid_to)
-      2. pre-hook B : overwrite SCD1 columns on rows still open
-      3. model SQL  : insert new versions for members with no open row
-      4. post-hooks : self-register, advance last_load_id
+    SCD1 columns carry the member's LATEST values (by updated_at) on every
+    version, so history never shows a stale birth date or language.
 
-    Step 3 DEPENDS ON step 1 having already run. A member whose SCD2
-    attributes changed no longer has an open row by the time the model
-    SELECT executes, which is exactly why it qualifies as "new". Do not
-    remove or reorder the pre-hooks without rewriting the SELECT.
-
-    REQUIRES --full-refresh on deploy: src_loaded_at -> src_load_id (VARCHAR),
-    adds dbt_updated_at.
+    REQUIRES --full-refresh with the bookmark at '0' on deploy (types and key
+    changed; see stg_members for why the bookmark matters on a rebuild).
 -#}
-
-{%- set scd2_cols = [
-    'ssn', 'first_name', 'last_name', 'middle_name',
-    'address_line1', 'address_line2', 'city', 'state', 'zip_code',
-    'phone', 'email'
-] -%}
-
-{%- set scd1_cols = [
-    'date_of_birth', 'gender', 'race_ethnicity', 'preferred_language',
-    'relationship_code', 'relationship_description',
-    'medicare_beneficiary_id', 'medicaid_id'
-] -%}
-
-{#- One timestamp for the whole run: every row this run touches carries it.
-    Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal needs
-    no conversion function wrapped around it. -#}
-{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
-
-{#- Hashes keep NULL distinct from '' -- a plain concat with a placeholder
-    string would collide the two. See macros/json_hash.sql. -#}
-{%- set scd2_hash_src = json_hash(scd2_cols, 'src') -%}
-{%- set scd1_hash_src = json_hash(scd1_cols, 'src') -%}
-
-
-{#- ---------- pre-hook A: close SCD2-changed rows ----------
-    {% raw %} around the guard so it is captured as literal text and evaluated
-    by dbt at hook-execution time. Without it, {% set %} renders the guard now
-    (parse pass, where is_incremental() is False) and the hook is captured empty
-    -- it then never runs on a real incremental. -#}
-{%- set hook_close_scd2 -%}
-{% raw %}{% if is_incremental() %}{% endraw %}
-UPDATE {{ this }} AS dm
-SET
-    valid_to        = CAST(src.raw_updated_at AS TIMESTAMPTZ),
-    system_valid_to = {{ run_ts }},
-    dbt_updated_at  = {{ run_ts }}
-FROM {% raw %}{{ ref('stg_members') }}{% endraw %} AS src
-WHERE dm.member_id = src.member_id
-  AND dm.valid_to IS NULL
-  AND src.is_valid = TRUE
-  -- Late-arrival guard. Without it, a record whose raw_updated_at predates the
-  -- current version sets valid_to < valid_from -- an interval that ends before
-  -- it begins -- and installs stale data as the current row. Leave this ON.
-  --AND src.raw_updated_at > dm.valid_from
-  AND dm.attr_hash IS DISTINCT FROM {{ scd2_hash_src }}
-{% raw %}{% endif %}{% endraw %}
-{%- endset -%}
-
-
-{#- ---------- pre-hook B: SCD1 overwrite in place ---------- -#}
-{%- set hook_update_scd1 -%}
-{% raw %}{% if is_incremental() %}{% endraw %}
-UPDATE {{ this }} AS dm
-SET
-{%- for c in scd1_cols %}
-    {{ c }} = src.{{ c }},
-{%- endfor %}
-    scd1_hash      = {{ scd1_hash_src }},
-    src_load_id    = src.src_load_id,
-    dbt_updated_at = {{ run_ts }}
-FROM {% raw %}{{ ref('stg_members') }}{% endraw %} AS src
-WHERE dm.member_id = src.member_id
-  AND dm.valid_to IS NULL
-  AND src.is_valid = TRUE
-  -- >= not > : a same-timestamp restatement of demographics should still apply
-  --AND src.raw_updated_at >= dm.valid_from
-  AND dm.scd1_hash IS DISTINCT FROM {{ scd1_hash_src }}
-{% raw %}{% endif %}{% endraw %}
-{%- endset -%}
 
 
 {#- ---------- post-hook A: self-register in etl_control ----------
@@ -108,8 +41,9 @@ ON CONFLICT (model_name) DO NOTHING
 
 {#- ---------- post-hook B: advance the load-id bookmark ----------
     GREATEST on VARCHAR: dlt load IDs are fixed-width epoch-second strings,
-    so lexical order matches chronological order.
--#}
+    so lexical order matches chronological order. run_started_ts() sits inside
+    {% raw %} so it is filled in when the hook runs, not when dbt parses the
+    project (see macros/run_started_ts.sql). -#}
 {%- set hook_watermark -%}
 UPDATE {{ target.schema }}.etl_control
 SET
@@ -117,108 +51,153 @@ SET
         COALESCE(last_load_id, '0'),
         COALESCE((SELECT MAX(src_load_id) FROM {{ this }}), '0')
     ),
-    last_run_at    = {{ run_ts }},
+    last_run_at    = {% raw %}{{ run_started_ts() }}{% endraw %},
     rows_processed = (
-        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {{ run_ts }}
+        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
     )
 WHERE model_name = 'dim_member'
 {%- endset -%}
 
 
-{#- incremental_strategy: delete+insert, not merge. dbt-postgres implements
-    it as "DELETE the incoming keys, then INSERT" in one transaction -- the
-    same upsert semantic, and supported on every Postgres version (MERGE
-    needs 15+). Every row this model emits is a NEW version with a freshly
-    generated surrogate key, so the delete leg normally matches nothing; it
-    only earns its keep on a re-run of the same batch, where it is what makes
-    the run idempotent. -#}
+{#- delete+insert on member_id = "replace these members": dbt deletes every
+    existing row for the member_ids in this result, then inserts the result.
+    The first build and every later run use the same SQL below. -#}
 {{
     config(
-        materialized     = 'incremental',
-        unique_key       = 'member_key',
+        materialized         = 'incremental',
         incremental_strategy = 'delete+insert',
-        on_schema_change = 'fail',
-        pre_hook  = [hook_close_scd2, hook_update_scd1],
-        post_hook = [hook_register, hook_watermark]
+        unique_key           = 'member_id',
+        on_schema_change     = 'fail',
+        post_hook            = [hook_register, hook_watermark]
     )
 }}
 
 
-{% if is_incremental() %}
+-- 1. Valid history rows of the batch's members, plus a fingerprint of the 11
+--    SCD2 columns (same fingerprint = no SCD2 change). jsonb keeps NULL
+--    distinct from '' (see macros/json_hash.sql).
+WITH hist AS (
 
-WITH src AS (
-
-    -- No watermark filter: the view is already scoped to unprocessed loads.
-    SELECT * FROM {{ ref('stg_members') }} WHERE is_valid = TRUE
+    SELECT
+        s.*,
+        MD5(jsonb_build_array(
+            s.ssn, s.first_name, s.last_name, s.middle_name,
+            s.address_line1, s.address_line2, s.city, s.state, s.zip_code,
+            s.phone, s.email
+        )::text) AS attr_hash
+    FROM {{ ref('stg_members') }} AS s
+    WHERE s.is_valid = TRUE
 
 ),
 
--- NOT filtered by anything: must cover every open row, or a member whose
--- current version predates this batch would look new and get duplicated.
-current_dim AS (
+-- 2. One row per member per DAY; the last change of the day wins.
+daily AS (
 
-    SELECT member_id
-    FROM {{ this }}
-    WHERE valid_to IS NULL
+    SELECT DISTINCT ON (member_id, raw_updated_date) *
+    FROM hist
+    ORDER BY member_id, raw_updated_date, raw_updated_at DESC, src_load_id DESC
+
+),
+
+-- 3. 1 = this day's row starts a new version (SCD2 values differ from the
+--    previous day-row, or there is no previous row), 0 = same version.
+flagged AS (
+
+    SELECT
+        *,
+        CASE WHEN attr_hash IS DISTINCT FROM
+                  LAG(attr_hash) OVER (PARTITION BY member_id ORDER BY raw_updated_date)
+             THEN 1 ELSE 0 END AS starts_version
+    FROM daily
+
+),
+
+-- 4. Running total of the 1s = version number.
+numbered AS (
+
+    SELECT
+        *,
+        SUM(starts_version) OVER (PARTITION BY member_id ORDER BY raw_updated_date
+                                  ROWS UNBOUNDED PRECEDING) AS version_no
+    FROM flagged
+
+),
+
+-- 5. Newest load that contributed to each version. The bookmark post-hook
+--    takes MAX(src_load_id), so even a no-change re-send moves it forward.
+loaded AS (
+
+    SELECT
+        *,
+        MAX(src_load_id) OVER (PARTITION BY member_id, version_no) AS version_load_id
+    FROM numbered
+
+),
+
+-- 6. One row per version: its first day.
+versions AS (
+
+    SELECT DISTINCT ON (member_id, version_no) *
+    FROM loaded
+    ORDER BY member_id, version_no, raw_updated_date
+
+),
+
+-- 7. First version reaches back to the 1900 sentinel.
+dated AS (
+
+    SELECT
+        *,
+        CASE WHEN version_no = 1 THEN DATE '1900-01-01'
+             ELSE raw_updated_date END AS valid_from
+    FROM versions
+
+),
+
+-- 8. Inclusive end: the day before the next version starts. NULL = current.
+bounded AS (
+
+    SELECT
+        *,
+        LEAD(valid_from) OVER (PARTITION BY member_id ORDER BY version_no) - 1 AS valid_to
+    FROM dated
+
+),
+
+-- 9. SCD1: the member's newest row by business date, applied to every version.
+latest_scd1 AS (
+
+    SELECT DISTINCT ON (member_id)
+        member_id,
+        date_of_birth, gender, race_ethnicity, preferred_language,
+        relationship_code, relationship_description,
+        medicare_beneficiary_id, medicaid_id
+    FROM hist
+    ORDER BY member_id, raw_updated_at DESC, src_load_id DESC
 
 )
 
 SELECT
-    {{ dbt_utils.generate_surrogate_key(['src.member_id', 'src.raw_updated_at']) }} AS member_key,
-    src.member_id,
+    -- valid_from is a DATE, so its text form is always YYYY-MM-DD: the key is
+    -- stable, and a version that did not move keeps its key across rebuilds.
+    MD5(b.member_id || '|' || b.valid_from::text)  AS member_key,
+    b.member_id,
 
-    {%- for c in scd2_cols %}
-    src.{{ c }},
-    {%- endfor %}
-    {%- for c in scd1_cols %}
-    src.{{ c }},
-    {%- endfor %}
+    -- SCD2: this version's values
+    b.ssn, b.first_name, b.last_name, b.middle_name,
+    b.address_line1, b.address_line2, b.city, b.state, b.zip_code,
+    b.phone, b.email,
 
-    {{ scd2_hash_src }}         AS attr_hash,
-    {{ scd1_hash_src }}         AS scd1_hash,
+    -- SCD1: the member's latest values, the same on every version
+    s1.date_of_birth, s1.gender, s1.race_ethnicity, s1.preferred_language,
+    s1.relationship_code, s1.relationship_description,
+    s1.medicare_beneficiary_id, s1.medicaid_id,
 
-    CAST(src.raw_updated_at AS TIMESTAMPTZ) AS valid_from,
-    CAST(NULL AS TIMESTAMPTZ)   AS valid_to,
-    {{ run_ts }}                AS system_valid_from,
-    CAST(NULL AS TIMESTAMPTZ)   AS system_valid_to,
-    src.src_load_id             AS src_load_id,
-    {{ run_ts }}                AS dbt_updated_at
+    b.attr_hash,
+    b.valid_from,
+    b.valid_to,
+    b.version_load_id                              AS src_load_id,
+    {{ run_started_ts() }}                         AS dbt_updated_at
 
-FROM src
-LEFT JOIN current_dim AS dm
-       ON dm.member_id = src.member_id
--- Sole live condition. Members whose SCD2 attributes changed were closed by
--- pre-hook A and no longer appear in current_dim, so they land here alongside
--- genuinely new members. SCD1-only changes still have an open row and are
--- correctly excluded -- pre-hook B already handled them.
-WHERE dm.member_id IS NULL
-
-{% else %}
-
-SELECT
-    {{ dbt_utils.generate_surrogate_key(['src.member_id', 'src.raw_updated_at']) }} AS member_key,
-    src.member_id,
-
-    {%- for c in scd2_cols %}
-    src.{{ c }},
-    {%- endfor %}
-    {%- for c in scd1_cols %}
-    src.{{ c }},
-    {%- endfor %}
-
-    {{ scd2_hash_src }}            AS attr_hash,
-    {{ scd1_hash_src }}            AS scd1_hash,
-
-    -- Business time backdated: initial load asserts "true since the beginning".
-    -- System time is NOT backdated -- we genuinely only learned this now.
-    TIMESTAMPTZ '1900-01-01T00:00:00Z' AS valid_from,
-    CAST(NULL AS TIMESTAMPTZ)      AS valid_to,
-    {{ run_ts }}                   AS system_valid_from,
-    CAST(NULL AS TIMESTAMPTZ)      AS system_valid_to,
-    src.src_load_id                AS src_load_id,
-    {{ run_ts }}                   AS dbt_updated_at
-
-FROM {{ ref('stg_members') }} AS src
-WHERE src.is_valid = TRUE
-
-{% endif %}
+FROM bounded AS b
+JOIN latest_scd1 AS s1 USING (member_id)

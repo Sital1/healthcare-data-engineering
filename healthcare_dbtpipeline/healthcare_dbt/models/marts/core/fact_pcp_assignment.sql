@@ -22,7 +22,7 @@
 
 {#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
     needs no conversion function wrapped around it. -#}
-{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
+{%- set run_ts = run_started_ts() -%}
 
 {%- set watermark -%}
 COALESCE(
@@ -50,9 +50,9 @@ SET
         COALESCE(last_load_id, '0'),
         COALESCE((SELECT MAX(src_load_id) FROM {{ this }}), '0')
     ),
-    last_run_at    = {{ run_ts }},
+    last_run_at    = {% raw %}{{ run_started_ts() }}{% endraw %},
     rows_processed = (
-        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {{ run_ts }}
+        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
     )
 WHERE model_name = 'fact_pcp_assignment'
 {%- endset -%}

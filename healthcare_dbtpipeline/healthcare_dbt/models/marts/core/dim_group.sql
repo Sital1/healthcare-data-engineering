@@ -63,7 +63,7 @@
 
 {#- Postgres parses the ISO 8601 'T'/'Z' form directly, so the literal
     needs no conversion function wrapped around it. -#}
-{%- set run_ts = "TIMESTAMPTZ '" ~ run_started_at.strftime('%Y-%m-%dT%H:%M:%SZ') ~ "'" -%}
+{%- set run_ts = run_started_ts() -%}
 
 {#- Hashes keep NULL distinct from '' -- a plain concat with a placeholder
     string would collide the two. See macros/json_hash.sql. Unqualified here
@@ -80,8 +80,8 @@
 {% raw %}{% if is_incremental() %}{% endraw %}
 UPDATE {{ this }} AS dm
 SET
-    scd_valid_to   = {{ run_ts }},
-    dbt_updated_at = {{ run_ts }}
+    scd_valid_to   = {% raw %}{{ run_started_ts() }}{% endraw %},
+    dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
 FROM {% raw %}{{ ref('stg_groups') }}{% endraw %} AS src
 WHERE dm.group_id = src.group_id
   AND dm.scd_valid_to IS NULL
@@ -101,7 +101,7 @@ SET
 {%- endfor %}
     scd1_hash      = {{ json_hash(scd1_cols, 'src') }},
     src_load_id    = src.src_load_id,
-    dbt_updated_at = {{ run_ts }}
+    dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
 FROM {% raw %}{{ ref('stg_groups') }}{% endraw %} AS src
 WHERE dm.group_id = src.group_id
   AND dm.scd_valid_to IS NULL
@@ -129,9 +129,9 @@ SET
         COALESCE(last_load_id, '0'),
         COALESCE((SELECT MAX(src_load_id) FROM {{ this }}), '0')
     ),
-    last_run_at    = {{ run_ts }},
+    last_run_at    = {% raw %}{{ run_started_ts() }}{% endraw %},
     rows_processed = (
-        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {{ run_ts }}
+        SELECT COUNT(*) FROM {{ this }} WHERE dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
     )
 WHERE model_name = 'dim_group'
 {%- endset -%}

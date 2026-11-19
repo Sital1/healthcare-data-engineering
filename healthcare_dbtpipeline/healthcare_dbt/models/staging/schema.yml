@@ -1,7 +1,12 @@
 models:
   - name: stg_members
-    description: "Staging table for members data"
+    description: "Full history of every member with an unprocessed change: one row per member per updated_at."
     data_tests:
+      # A member now appears once per version, so member_id alone is not
+      # unique; member + change timestamp is.
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [member_id, raw_updated_at]
       - dbt_utils.expression_is_true:
           arguments:
             expression: "date_of_birth <= CURRENT_DATE"
@@ -9,10 +14,9 @@ models:
             severity: warn
     columns:
       - name: member_id
-        description: "Member ID of the member. Business key for the members table."
+        description: "Member ID of the member. Business key for the members table (repeats once per version here)."
         data_tests:
           - not_null
-          - unique
       - name: subscriber_id
         description: "Subscriber ID of the member."
         data_tests:

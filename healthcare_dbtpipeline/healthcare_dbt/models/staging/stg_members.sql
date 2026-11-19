@@ -1,15 +1,30 @@
 {#-
-    stg_members — cleansing + dedupe view over healthcare_raw.members
+    stg_members — FULL HISTORY of every member with an unprocessed change
 
-    Materialized as a VIEW and filtered to the loads that dim_member has NOT
-    yet consumed. There is no post-hook here: a view has no batch of its own
-    to record, and advancing the watermark at build time would empty the view
-    before the dimension ever read it. dim_member owns the bookmark and
-    advances it only after its rows are safely written.
+    Returns every version (one row per member per updated_at) of each member
+    who has at least one row in a load dim_member has NOT yet consumed.
+    dim_member rebuilds those members' timelines from it, ordered by business
+    date, which is what lets a late, backdated change land in the right place.
 
-    Selecting from this view therefore means "unprocessed member changes",
-    not "all members". Anything needing current state for every member should
-    read dim_member (valid_to IS NULL), not this.
+      batch_members : WHO -- member_ids in unprocessed, committed loads
+      history       : WHAT -- all their committed rows, from EVERY load
+                      (no bookmark filter: older loads are the history)
+      ranked/deduped: exact re-sends of the same updated_at collapse to one
+                      row (latest load wins); different updated_at = kept
+
+    There is no post-hook here: a view has no batch of its own to record, and
+    advancing the watermark at build time would empty the view before the
+    dimension ever read it. dim_member owns the bookmark and advances it only
+    after its rows are safely written; after that this view is empty again.
+
+    Not "all members": members with nothing new are absent. Anything needing
+    current state for every member should read dim_member, not this.
+
+    A FULL REBUILD needs dim_member's bookmark at '0' first (rewind / drop
+    etl_control), otherwise only members with unprocessed rows come through.
+
+    Rows with a NULL updated_at would share one partition in `ranked` and
+    collapse to one; the source always sets updated_at today.
 -#}
 
 {{ config(materialized='view') }}
@@ -35,48 +50,26 @@ COALESCE(
 {%- endset -%}
 
 
-WITH unprocessed AS (
-
-    SELECT *
+WITH batch_members AS (      -- 1. WHO: members with at least one unprocessed row
+    SELECT DISTINCT member_id
     FROM {{ source('healthcare_raw', 'members') }}
-    WHERE member_id IS NOT NULL
-      AND subscriber_id IS NOT NULL
-
-      -- Filter on the RAW column, not on dlt_load_timestamp(). A predicate on
-      -- the bare column can use an ordinary index on _dlt_load_id; wrapping it
-      -- in a function would need a matching expression index instead. This
-      -- predicate is the entire reason the model stays cheap as raw grows.
-      -- dlt load IDs are fixed-width epoch-second strings, so lexical order
-      -- matches chronological order.
-      AND _dlt_load_id > {{ watermark }}
-
-      -- Only loads dlt finished writing. Without this, a dbt run that lands
-      -- mid-load consumes a partial batch and the watermark skips the rest.
-      AND _dlt_load_id IN (
-            SELECT load_id
-            FROM {{ source('healthcare_raw', '_dlt_loads') }}
-            WHERE status = 0
-      )
-
+    WHERE member_id IS NOT NULL AND subscriber_id IS NOT NULL
+      AND _dlt_load_id > {{ watermark }}                             -- same watermark as today
+      AND _dlt_load_id IN (SELECT load_id FROM {{ source('healthcare_raw', '_dlt_loads') }} WHERE status = 0)
 ),
 
-ranked AS (
-
-    SELECT
-        *,
-        -- created_at does NOT change when a record is updated, so it cannot
-        -- break ties between two versions of a member inside one load.
-        -- updated_at can. _dlt_id is the final tiebreak so the result is
-        -- deterministic on a rerun.
-        --
-        -- Postgres has no QUALIFY, so the window function lands in its own
-        -- CTE and the next one filters on it.
-        ROW_NUMBER() OVER (
-            PARTITION BY member_id
-            ORDER BY _dlt_load_id DESC, updated_at DESC, _dlt_id DESC
-        ) AS row_num
-    FROM unprocessed
-
+history AS (                 -- 2. WHAT: every committed row those members have EVER had
+    SELECT r.*
+    FROM {{ source('healthcare_raw', 'members') }} r
+    WHERE r.member_id IN (SELECT member_id FROM batch_members)
+      AND r.subscriber_id IS NOT NULL
+      AND r._dlt_load_id IN (SELECT load_id FROM {{ source('healthcare_raw', '_dlt_loads') }} WHERE status = 0)
+      -- NO bookmark filter here: old loads are exactly what we need
+),
+ranked AS (                  -- 3. collapse exact re-sends: one row per member per updated_at
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY member_id, updated_at
+                                 ORDER BY _dlt_load_id DESC, _dlt_id DESC) AS row_num
+    FROM history
 ),
 
 deduped AS (
@@ -144,6 +137,12 @@ cleansed AS (
 
         created_at                                                        AS raw_created_at,
         updated_at                                                        AS raw_updated_at,
+
+        -- Business DATE of the change, in the warehouse's zone (pinned
+        -- America/Chicago). Explicit zone: a bare ::date would follow the
+        -- session's TimeZone, so one timestamp could land on different days.
+        -- dim_member's versions are date-grain (inclusive valid_to).
+        (updated_at AT TIME ZONE 'America/Chicago')::date                 AS raw_updated_date,
 
         _dlt_load_id                                                      AS src_load_id,
         {{ dlt_load_timestamp() }}                                        AS loaded_at
