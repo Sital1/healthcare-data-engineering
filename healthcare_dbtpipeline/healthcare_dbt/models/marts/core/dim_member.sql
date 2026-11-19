@@ -24,6 +24,9 @@
     SCD1 columns carry the member's LATEST values (by updated_at) on every
     version, so history never shows a stale birth date or language.
 
+    One extra row, member_key '-1' / member_id 'UNKNOWN', is the Unknown
+    member that unresolved fact rows point at (see the end of the file).
+
     REQUIRES --full-refresh with the bookmark at '0' on deploy (types and key
     changed; see stg_members for why the bookmark matters on a rebuild).
 -#}
@@ -201,3 +204,46 @@ SELECT
 
 FROM bounded AS b
 JOIN latest_scd1 AS s1 USING (member_id)
+
+-- The Unknown member (member_key '-1'). Facts whose member_id has no version
+-- in this dimension point here instead of carrying a NULL key, so an INNER
+-- JOIN to dim_member never silently drops them and totals still reconcile.
+-- When the real member arrives, each fact's re-point pre-hook moves its rows
+-- to the real key; a true orphan stays on '-1'.
+--
+-- Part of the model's own output, so every build (full refresh or
+-- incremental) writes it. delete+insert on member_id replaces it each run,
+-- so it never duplicates. Exclude it when counting members:
+--     WHERE member_key <> '-1'
+UNION ALL
+
+SELECT
+    '-1'                                           AS member_key,
+    'UNKNOWN'                                      AS member_id,
+
+    NULL      AS ssn,
+    'Unknown' AS first_name,
+    'Unknown' AS last_name,
+    NULL      AS middle_name,
+    'Unknown' AS address_line1,
+    NULL      AS address_line2,
+    'Unknown' AS city,
+    NULL      AS state,
+    NULL      AS zip_code,
+    NULL      AS phone,
+    NULL      AS email,
+
+    NULL      AS date_of_birth,
+    'Unknown' AS gender,
+    NULL      AS race_ethnicity,
+    NULL      AS preferred_language,
+    NULL      AS relationship_code,
+    'Unknown' AS relationship_description,
+    NULL      AS medicare_beneficiary_id,
+    NULL      AS medicaid_id,
+
+    NULL                                           AS attr_hash,
+    DATE '1900-01-01'                              AS valid_from,
+    NULL                                           AS valid_to,
+    '0'                                            AS src_load_id,
+    {{ run_started_ts() }}                         AS dbt_updated_at

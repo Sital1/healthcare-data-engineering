@@ -1,6 +1,14 @@
 models:
   - name: fact_enrollment
     description: "Enrollment fact table. Incremental upsert, no SCD2/bitemporal — one row per enrollment transaction."
+    data_tests:
+      # rows parked on the Unknown member: orphans, or members not loaded yet.
+      # WARN, not error: the rows load and reconcile; this is the signal to chase.
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "member_key <> '-1'"
+          config:
+            severity: warn
     columns:
       - name: enrollment_id
         description: "Natural key for the enrollment transaction. Business key, also the incremental unique_key."
@@ -10,9 +18,17 @@ models:
       - name: member_id
         description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member. NULL means the join failed to resolve — either an orphan member_id (flagged in stg_enrollment's dq_issues) or a member whose dimension history doesn't cover this enrollment's effective_date."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member. '-1' = the Unknown member: the member_id has no version in dim_member (an orphan such as MBR_ORPHAN_*, or a member not loaded yet; the re-point pre-hook moves it to the real key once the member arrives)."
         data_tests:
+          # never NULL: unresolved rows point at dim_member's Unknown row ('-1')
           - not_null:
+              config:
+                severity: error
+          # every key must exist in dim_member (full table to full table)
+          - relationships:
+              arguments:
+                to: ref('dim_member')
+                field: member_key
               config:
                 severity: error
       - name: plan_key
@@ -30,6 +46,14 @@ models:
 
   - name: fact_pcp_assignment
     description: "PCP assignment fact table. Incremental upsert, no SCD2/bitemporal — one row per assignment transaction."
+    data_tests:
+      # rows parked on the Unknown member: orphans, or members not loaded yet.
+      # WARN, not error: the rows load and reconcile; this is the signal to chase.
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "member_key <> '-1'"
+          config:
+            severity: warn
     columns:
       - name: assignment_id
         description: "Natural key for the assignment transaction. Business key, also the incremental unique_key."
@@ -39,11 +63,19 @@ models:
       - name: member_id
         description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member. '-1' = the Unknown member: the member_id has no version in dim_member (an orphan such as MBR_ORPHAN_*, or a member not loaded yet; the re-point pre-hook moves it to the real key once the member arrives)."
         data_tests:
+          # never NULL: unresolved rows point at dim_member's Unknown row ('-1')
           - not_null:
               config:
-                severity: warn
+                severity: error
+          # every key must exist in dim_member (full table to full table)
+          - relationships:
+              arguments:
+                to: ref('dim_member')
+                field: member_key
+              config:
+                severity: error
       - name: provider_key
         description: "Resolved via point-in-time join against dim_provider. NULL means the join failed to resolve — either an orphan pcp_id (flagged in stg_pcp_assignment's dq_issues) or a provider whose dimension history doesn't cover this assignment's effective_date."
         data_tests:
@@ -53,6 +85,14 @@ models:
 
   - name: fact_billing
     description: "Premium billing fact table. Incremental upsert, no SCD2/bitemporal — one row per billing transaction."
+    data_tests:
+      # rows parked on the Unknown member: orphans, or members not loaded yet.
+      # WARN, not error: the rows load and reconcile; this is the signal to chase.
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "member_key <> '-1'"
+          config:
+            severity: warn
     columns:
       - name: billing_id
         description: "Natural key for the billing transaction. Business key, also the incremental unique_key."
@@ -62,8 +102,16 @@ models:
       - name: member_id
         description: "Durable key: the member's business id, stored alongside member_key (Kimball type 7). Use it only for current-state reporting and for re-keying member_key when dim_member rebuilds a member's history. For history ('as it was'), join dim_member on member_key."
       - name: member_key
-        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member, anchored on billing_period_start."
+        description: "The foreign key to join dim_member (the version true on this row's date). Resolved via point-in-time join against dim_member, anchored on billing_period_start. '-1' = the Unknown member: the member_id has no version in dim_member (an orphan such as MBR_ORPHAN_*, or a member not loaded yet; the re-point pre-hook moves it to the real key once the member arrives)."
         data_tests:
+          # never NULL: unresolved rows point at dim_member's Unknown row ('-1')
           - not_null:
               config:
-                severity: warn
+                severity: error
+          # every key must exist in dim_member (full table to full table)
+          - relationships:
+              arguments:
+                to: ref('dim_member')
+                field: member_key
+              config:
+                severity: error

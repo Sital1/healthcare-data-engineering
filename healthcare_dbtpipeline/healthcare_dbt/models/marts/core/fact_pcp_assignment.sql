@@ -41,8 +41,8 @@ COALESCE(
     again on its own date and fixes only the rows that disagree; correct rows
     are not touched. Checks the whole table, so it also heals rows left wrong
     by an earlier run that failed between dim_member and this model.
-    A NULL key whose member now exists gets filled in the same way; a member
-    that still does not exist (an orphan) has no match and stays NULL.
+    A row on the Unknown member ('-1') whose member now exists is moved to
+    the real key the same way; a true orphan has no match and stays on '-1'.
     Runs before the batch upsert below, which resolves new rows in its join. -#}
 {%- set hook_repoint_member -%}
 {% raw %}{% if is_incremental() %}{% endraw %}
@@ -54,6 +54,22 @@ FROM {% raw %}{{ ref('dim_member') }}{% endraw %} AS dm
 WHERE dm.member_id = f.member_id
   AND f.effective_date BETWEEN dm.valid_from AND COALESCE(dm.valid_to, DATE '9999-12-31')
   AND f.member_key IS DISTINCT FROM dm.member_key
+{% raw %}{% endif %}{% endraw %}
+{%- endset -%}
+
+
+{#- ---------- pre-hook: no NULL member keys ----------
+    Rows that still have no matching member after the re-point above point at
+    dim_member's Unknown row ('-1') instead of NULL. New rows already get '-1'
+    from the COALESCE in the main query; this covers rows loaded before the
+    Unknown row existed, so no full refresh is needed to switch over. -#}
+{%- set hook_unknown_member -%}
+{% raw %}{% if is_incremental() %}{% endraw %}
+UPDATE {{ this }}
+SET
+    member_key     = '-1',
+    dbt_updated_at = {% raw %}{{ run_started_ts() }}{% endraw %}
+WHERE member_key IS NULL
 {% raw %}{% endif %}{% endraw %}
 {%- endset -%}
 
@@ -95,7 +111,7 @@ WHERE model_name = 'fact_pcp_assignment'
         unique_key       = 'assignment_id',
         incremental_strategy = 'delete+insert',
         on_schema_change = 'fail',
-        pre_hook  = [hook_repoint_member],
+        pre_hook  = [hook_repoint_member, hook_unknown_member],
         post_hook = [hook_register, hook_watermark]
     )
 }}
@@ -113,7 +129,7 @@ SELECT
     src.assignment_id,
 
     src.member_id,
-    dm.member_key,
+    COALESCE(dm.member_key, '-1')  AS member_key,   -- '-1' = dim_member's Unknown row
     dp.provider_key,
 
     -- Degenerate dimension -- carried reference, not a resolved join.

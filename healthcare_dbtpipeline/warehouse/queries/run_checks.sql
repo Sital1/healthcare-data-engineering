@@ -16,7 +16,9 @@
 -- batch touched, changed or not. What actually changed is read from each
 -- version's src_load_id (the newest load that contributed to it). Versions
 -- are DATE-grain with an INCLUSIVE valid_to (the next version starts
--- valid_to + 1); valid_to NULL = current.
+-- valid_to + 1); valid_to NULL = current. member_key '-1' (member_id
+-- 'UNKNOWN') is the Unknown member that unresolved facts point at; it is
+-- rewritten every run, so the dim_member sections leave it out.
 --
 -- Sections
 --   0. Did dbt_core actually run?           6. Fact rows written this run
@@ -127,7 +129,8 @@ v as (
            to_timestamp(split_part(d.src_load_id, '.', 1)::numeric)::date              as loaded_on
     from dbt_ssitoula.dim_member d, r
     where d.member_id in (select member_id from dbt_ssitoula.dim_member, r
-                          where dbt_updated_at = r.ts)
+                          where dbt_updated_at = r.ts
+                            and member_key <> '-1')      -- the Unknown row is rewritten every run
 ),
 per_member as (
     select v.member_id,
@@ -168,6 +171,7 @@ select d.member_id,
        d.member_key
 from dbt_ssitoula.dim_member d, r
 where d.dbt_updated_at = r.ts
+  and d.member_key <> '-1'           -- the Unknown row is rewritten every run
 order by d.member_id, d.valid_from;
 
 
@@ -185,6 +189,7 @@ new_m as (
     select d.*
     from dbt_ssitoula.dim_member d, r
     where d.dbt_updated_at = r.ts
+      and d.member_key <> '-1'       -- the Unknown row is rewritten every run
       and not exists (select 1 from raw.members x
                       where x.member_id = d.member_id and x._dlt_load_id < r.lid)
 )

@@ -211,7 +211,7 @@
 5. Modify a member's address in raw, reload, rerun `dim_member` — verify old row closed (both `_to` columns set) and new row inserted with a new `member_key`
 6. Run `python scripts/load_to_snowflake.py --late-arriving` — verify `system_valid_from` (late load date) diverges from `valid_from` (true, earlier change date) on the new version
 7. Add an `error`-severity test on `fact_enrollment` asserting `member_key IS NOT NULL` (ports forward Month 1's `RAISE NOTICE 'unresolved member_key'` check as an enforced test) — **done**
-8. Add an "Unknown member" placeholder row (`member_key = -1`) in `dim_member` for facts that reference a member absent from the dimension entirely — **not yet built**, the test exists but nothing resolves to a placeholder yet, an unresolved join just surfaces `NULL` and fails the test
+8. Add an "Unknown member" placeholder row (`member_key = -1`) in `dim_member` for facts that reference a member absent from the dimension entirely — **built 2026-11-18** (see "Late-Arriving Data Process", A)
 9. Point `fact_enrollment`'s point-in-time join at `valid_from`/`valid_to` (business time); document `system_valid_from`/`system_valid_to` in `schema.yml` as reserved for audit/report-reproduction queries only — join done, `schema.yml` documentation of the two timelines not yet added
 
 **Siblings built the same session, simpler variant:** `dim_group`, `dim_plan`, `dim_provider` follow the identical hand-rolled pre_hook/post_hook mechanism, but are **not bitemporal** — none of GROUPS/PLANS/PCP_REFERENCE has an `updated_at` signal, so there's only one time pair (`scd_valid_from`/`scd_valid_to`), plus a `valid_from_source` column (`'effective_date'` | `'load_time'` | `'sentinel'`) recording whether that row's start date is a real business signal or a fallback. `dim_group`/`dim_plan` seed `scd_valid_from` from `LEAST(effective_date, loaded_at)` on a row's first version (clamped so a future-dated `effective_date` can't invert the interval); `dim_provider` has no `effective_date` at all, so it uses the plain sentinel like `dim_member` does.
@@ -376,21 +376,65 @@ Build and test each of these explicitly:
 
 ---
 
-## Late-Arriving Data Process (B decided and built 2026-11-18; A and C still open)
+## Late-Arriving Data Process (A and B decided 2026-11-18; C still open)
 
 Added 2026-11-17. Two different problems share the "late-arriving" name and
-need separate answers. Section B is now decided and built; A and C are open.
+need separate answers. A: decided, built for dim_member (other dims next).
+B: decided and built. C: open.
 
-### A. Fact arrives before (or without) its dimension row
+### A. Fact arrives before (or without) its dimension row — DECIDED 2026-11-18: Unknown row per dimension
 
 A billing/enrollment/PCP row references a `member_id` or `pcp_id` that is not
-in `dim_member` / `dim_provider` yet. Today: the point-in-time `LEFT JOIN`
-leaves `member_key` / `provider_key` NULL and the `test_core` not_null tests
-flag it (`error` on fact_enrollment.member_key and
-fact_pcp_assignment.provider_key, `warn` elsewhere). That catches it but does
-not *handle* it.
+in `dim_member` / `dim_provider` yet (late member, or a true orphan such as
+`MBR_ORPHAN_*` / `PCP_INVALID_*`). Before: the point-in-time `LEFT JOIN` left
+the key NULL, so any report that `INNER JOIN`ed the dimension silently lost the
+row (billing was 1046 rows short), and `test_core` was red on known orphans
+every run.
 
-Options to evaluate:
+**Decision: option 2, one Unknown row per dimension** (key `'-1'`). Chosen over
+the inferred member (option 3: more correct but more work and makes dim_member
+depend on fact staging) and over keeping NULLs. Production context: Unknown
+rows (often also `-2` Not applicable, `-3` Error) are the near-universal
+Kimball default; inferred members are common where one source reliably runs
+ahead of another (claims before eligibility); NULL keys + `LEFT JOIN`
+discipline is common in modern dbt shops but breaks when analysts write their
+own joins.
+
+**How the row survives a full refresh:** a `UNION ALL` in the dimension's own
+model SQL (chosen over a post-hook insert or seed files: it is visible, part of
+lineage, and fails loudly if columns change). Seeds become worth it if several
+special rows per dimension are added later.
+
+**Step 1 — dim_member — BUILT 2026-11-18:**
+- `dim_member` `UNION ALL`s `member_key '-1'`, `member_id 'UNKNOWN'`, text
+  attributes `'Unknown'`, valid `1900-01-01` → NULL. `delete+insert` on
+  `member_id` rewrites it every run, so it never duplicates; it passes the
+  timeline test.
+- Facts: `COALESCE(dm.member_key, '-1')`; second pre-hook
+  `hook_unknown_member` turns existing NULL keys into `'-1'` (no full refresh
+  needed). The re-point hook moves a `'-1'` row to the real key once the member
+  exists; a true orphan stays on `'-1'`.
+- Tests on each fact's `member_key`: `not_null` (error), `relationships` to
+  `dim_member.member_key` (error, full table), model-level
+  `member_key <> '-1'` (**warn** = the orphan signal). Behaviour change:
+  enrollment orphans no longer fail `test_core`; they warn.
+- Reports: exclude `member_key = '-1'` when counting members, keep it when
+  summing money so totals reconcile.
+- How to verify: `run_checks`-style queries (one `-1` row in dim_member; 0
+  NULL keys; 82 / 1046 / 60 rows on `-1`; `INNER JOIN` totals equal the raw
+  totals) plus a temp-table simulation of a `-1` row being re-pointed.
+
+**Step 2 — TODO:** Unknown rows in `dim_provider`, `dim_plan`, `dim_group`
+(their older close-and-append logic needs an "only if missing" guard on
+incremental runs), plus `COALESCE` and the same tests for `provider_key`,
+`plan_key`, `group_key`. Until then `provider_key` (40 `PCP_INVALID_*`) is the
+only `test_core` error.
+
+**Possible later:** an end-to-end "early fact" scenario (fact for a brand-new
+member in one load, the member in a later one) to watch a `-1` row heal
+through the DAG.
+
+Options that were evaluated:
 
 1. **Keep NULL keys + test (current).** Simple and visible, but every run is
    red until the member shows up, and reports that join to the dim drop the row.
@@ -456,11 +500,13 @@ the same with `late_arriving_record`. `run_checks.sql` section 12 shows the
 result (12b: timeline with arrival order + sanity, 12c: out-of-order versions).
 
 **Still to do for B:**
-- Deploy the fact change (new `member_id` column): rewind the 3 fact
-  bookmarks to `'0'`, `dbt run --full-refresh --select fact_enrollment
-  fact_billing fact_pcp_assignment`.
-- Singular test that fails on a gap / overlap / second current version in
-  `dim_member` (the check exists as `run_checks.sql` section 8).
+- ~~Singular test for the timeline~~ **done 2026-11-18:**
+  `tests/assert_dim_member_timeline_valid.sql` (error severity, runs in
+  `test_core`): inverted interval, gap/overlap, current versions <> 1, current
+  not last, first version not at 1900-01-01. Proven by planting each problem
+  in a temp copy of `dim_member`.
+- ~~Deploy the fact change~~ **done 2026-11-18** (full refresh of the 3 facts;
+  every `member_key` matches its point-in-time version).
 - Same-day collapse means two changes on one day keep only the last one;
   revisit if a source ever sends intraday changes that matter.
 - `stg_members` reads all of `raw.members` for the batch's members on every
@@ -528,7 +574,7 @@ same "stop vs. flag" question for duplicate rows.
 - [x] Snowflake + dbt connected and `dbt debug` green
 - [x] 7 staging models with sources.yml
 - [x] Generic tests on all staging models
-- [~] At least 3 custom singular tests — **tabled, explicitly undecided (2026-08-25).** Everything moved to generic `dbt_utils` tests (`accepted_range`, `expression_is_true`); zero singular `.sql` tests remain. Not dropped, not fulfilled — revisit later.
+- [~] At least 3 custom singular tests — **1 of 3 (2026-11-18):** `assert_dim_member_timeline_valid` (dim_member timeline integrity). Everything else moved to generic `dbt_utils` tests in August; 2 more still to find.
 - [~] ~~Snapshots for at least 2 dimension tables~~ — dropped `dbt snapshot` entirely in favor of hand-rolled SCD2 (see Step 2.8) for a genuinely append-only raw layer and fully custom/debuggable comparison logic. All 4 dimensions (`dim_member`, `dim_group`, `dim_plan`, `dim_provider`) do this, more than the original "2 dimension tables" ask — arguably exceeds the spirit of the deliverable even though it doesn't literally use `dbt snapshot`.
 - [ ] 1 seed table used in a model — `state_codes` earmarked (Step 2.9), tabled for now (2026-08-25); currently a `dbt_project.yml` var as a stopgap
 - [x] Incremental model for `fact_enrollment` — done, plus `fact_pcp_assignment`/`fact_billing` (not in the original ask) using the same pattern
