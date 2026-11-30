@@ -96,6 +96,9 @@ default_args = {
     "max_retry_delay": timedelta(minutes=10),
     # Fires only when a task has exhausted all retries and is truly `failed`.
     "on_failure_callback": alert_on_failure,
+    # Single-slot pool shared with healthcare_idempotency_check: both DAGs move
+    # etl_control bookmarks, so their tasks must never interleave.
+    "pool": "healthcare_warehouse",
 }
 
 
@@ -144,6 +147,11 @@ with DAG(
     # runaway guard; the BUSINESS DEADLINE ("ready by 07:00") is a separate,
     # pipeline-independent watcher -- see dags/healthcare_deadline_check.py.
     dagrun_timeout=timedelta(minutes=30),
+    # Never two runs at once. Bookmarks compare dlt load ids, which are load
+    # START times: if two runs overlapped, a slow load could commit after a
+    # faster, later-started one was already consumed, and its lower id would
+    # fall behind the bookmark and be skipped forever.
+    max_active_runs=1,
     tags=["healthcare", "dbt"],
 ) as dag:
 

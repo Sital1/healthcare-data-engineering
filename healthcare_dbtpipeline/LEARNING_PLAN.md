@@ -349,6 +349,56 @@ Rebuild `mart_enrollment_summary` and `mart_billing_summary` as dbt models.
 3. Observe: Airflow creates one DagRun per day, runs them in parallel (or series per config)
 4. Verify Snowflake row counts are unchanged after the backfill
 
+**Built 2026-11-30 — idempotency proven, backfill DAG still to do.**
+
+*Why the original steps above don't apply as written:* Airflow's backfill is
+**date-based** (one DAG run per logical date), but this pipeline's dbt models
+select data by **load-id bookmark** (`etl_control.last_load_id`), not by date.
+A date backfill of `healthcare_pipeline` just runs `baseline` repeatedly: no
+new load, bookmarks unchanged, nothing reprocessed. Two different jobs:
+
+| Want to… | Tool |
+|---|---|
+| load data for missed dates (outage, late daily files) | Airflow Backfill, once ingest reads a file per `{{ ds }}` |
+| reprocess data already in raw (bug fix, new column) | rewind bookmarks + re-run dbt |
+
+*Why replay is safe here:* raw is append-only; `dim_member` rebuilds each
+member from their FULL history whatever the bookmark (so a partial replay
+can't regress it); facts take the newest copy of each id in the replayed
+window (a newer load is always inside any window that contains an older one)
+and `delete+insert` on the business id; keys are hashes of business values.
+Lookback-window incrementals ("reprocess the last 3 days") were not needed:
+selection by arrival means late data of any age is picked up.
+
+*What was built:*
+- `scripts/ingest/idempotency.py` → `python -m ingest idempotency
+  snapshot|rewind|compare|cleanup`. Fingerprint = row count + one md5 over
+  every row minus `dbt_updated_at`; `_before` copies in schema `idempotency`;
+  row-level diff with `EXCEPT ALL`; results in `idempotency.check_runs`.
+  Rewind: `full` ('0'), `partial` (just before the N newest loads, never moving
+  a bookmark forward), `none`.
+- `dags/healthcare_idempotency_check.py`: manual DAG, params `mode`,
+  `loads_back`, `models` (default all 7):
+  `snapshot_before → rewind_bookmarks → dbt_replay → test_core →
+  compare_after (runs even if earlier tasks fail) → cleanup (only on a clean
+  compare)`. No retries; copies kept on failure for diff/restore.
+- Overlap protection: single-slot Airflow pool `healthcare_warehouse` used by
+  every task of both DAGs, and `max_active_runs=1` on `healthcare_pipeline`
+  (dlt load ids are load START times, so overlapping runs could let a bookmark
+  skip a slow load forever).
+
+*Result:* all three variants pass on all 7 models with 0 differing rows,
+including a partial replay run right after new and changed records were
+loaded (5 passing checks recorded on 2026-11-30). `dim_plan` / `dim_group` /
+`dim_provider` pass too, but only because plans, groups and providers have
+loaded once; their close-and-append design would regress on a partial replay
+of a later correction.
+
+*Still to do:* a `healthcare_backfill` DAG reusing the same rewind/snapshot
+pieces, but **reporting** before/after differences instead of failing on them
+(a bug-fix backfill is supposed to change data). Optionally schedule the
+idempotency check weekly (e.g. Sunday 03:00).
+
 ---
 
 ## Phase 5: Failure Scenarios (Week 3–4)

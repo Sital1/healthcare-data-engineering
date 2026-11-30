@@ -6,6 +6,7 @@ CLI:  python -m ingest <subcommand>
   validate         check a load_id landed and is downstream-visible
   watermark show   print etl_control
   rewind-watermark move a model's last_load_id backward (backfill)
+  idempotency      replay check: snapshot | rewind | compare | cleanup
 
 Exit codes: 0 ok | 1 validation/assertion failure | 2 operational fault
             (missing file, connection) | 3 bad CLI args.
@@ -195,6 +196,17 @@ def cmd_rewind(a: argparse.Namespace) -> int:
     return rewind(a.model, a.to, a.to_timestamp, a.force, a.dry_run)
 
 
+def cmd_idempotency(a: argparse.Namespace) -> int:
+    from . import idempotency as idem
+    if a.step == "snapshot":
+        return idem.snapshot(a.check_id, idem.parse_models(a.models), a.mode)
+    if a.step == "rewind":
+        return idem.rewind(idem.parse_models(a.models), a.mode, a.loads_back)
+    if a.step == "compare":
+        return idem.compare(a.check_id)
+    return idem.cleanup(a.check_id)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ingest", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -241,6 +253,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_rewind)
+
+    sp = sub.add_parser("idempotency", help="replay check (see ingest/idempotency.py)")
+    sp.add_argument("step", choices=["snapshot", "rewind", "compare", "cleanup"])
+    sp.add_argument("--check-id", default="manual")
+    sp.add_argument("--models", default="all", help="'all' or csv of dbt models")
+    sp.add_argument("--mode", choices=["full", "partial", "none"], default="full")
+    sp.add_argument("--loads-back", type=int, default=3,
+                    help="mode=partial: replay this many newest committed loads")
+    sp.set_defaults(func=cmd_idempotency)
     return p
 
 
