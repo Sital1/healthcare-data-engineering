@@ -93,3 +93,70 @@ A fact dated Oct 25 now matches two member versions, and the newer Newtown addre
 4. **Healthcare specifically.** My guess is that eligibility (coverage start/end, retro terminations) needs true history because it affects claims and billing, while demographics like address can be forward-only. Is that the usual split?
 5. **Stale late arrivals.** For a late change that's older than what we already have (option B's second case), is logging it and not applying it acceptable? Who would review that log?
 6. **Fact tables.** If history is rewritten (option A), is it normal to update `member_key` on fact rows that were already loaded? Or are facts usually left pointing at the version that was current when they were loaded?
+
+## 3. Backfills: date-partitioned pipelines vs. my bookmark-driven one
+
+### Example
+
+**How my pipeline picks up work.** Every dbt model keeps a bookmark
+(`etl_control.last_load_id`, the newest dlt load it has processed) and
+processes *every raw load after it*, whatever dates those rows carry.
+Reprocessing = rewind the bookmark and re-run:
+
+```sql
+update etl_control set last_load_id = '0' where model_name = 'fact_billing';  -- then re-run dbt
+```
+
+Late data of any age is picked up automatically, because selection is by
+arrival, not by date. `dim_member` rebuilds each affected member's whole SCD2
+timeline from all of their raw history, ordered by business date, so arrival
+order doesn't matter. I built an idempotency check (rewind → replay → compare
+row counts, hashes and a row-level diff); full, partial and no-op replays all
+reproduce every table exactly.
+
+**How a date-semantic pipeline does it** (the kind Airflow's Backfill button
+is designed for). Each run owns one day, `data_interval_start` →
+`data_interval_end`, and *overwrites* that day's partition:
+
+```python
+extract:  --from '{{ data_interval_start }}' --to '{{ data_interval_end }}' --out .../dt={{ ds }}/
+load:     overwrite partition dt={{ ds }}
+dbt:      --vars '{"run_date": "{{ ds }}"}'   -- model: delete+insert on billing_date = run_date
+```
+
+After a bug fix for Nov 1–7: `airflow backfill create --dag-id billing_daily
+--from-date 2026-11-01 --to-date 2026-11-07` creates 7 independent runs, each
+replacing only its own day.
+
+**Where I noticed the difference.** Airflow's date backfill does nothing
+useful in my pipeline: it runs the DAG for past dates, but dbt is driven by
+load-id bookmarks, so no data is reprocessed. And in the date-semantic pattern,
+a Nov 3 row that arrives on Nov 10 is not in Nov 3 unless something re-runs
+Nov 3.
+
+### Questions
+
+1. **Which pattern do your Airflow pipelines use?** Date-partitioned
+   (`data_interval` / `{{ ds }}`), a watermark/bookmark like mine, or a mix
+   (e.g. partitioned raw and facts, dimensions rebuilt from history)?
+2. **Late data with date partitions.** How do you catch rows that arrive after
+   their date's run? A lookback window (how many days?), scheduled re-backfills
+   of the last N days, event-driven backfills when a late file lands? What
+   happens to data later than the window?
+3. **SCD2 dimensions in a date-partitioned world.** Built day by day with
+   `depends_on_past=True` / `max_active_runs=1` (so a backfill must replay days
+   in order), or rebuilt from full history like my `dim_member`? How do you
+   handle a backdated change there?
+4. **Running a backfill in practice.** Who triggers it and how (UI, CLI, a
+   dedicated backfill DAG)? What guardrails: reconciliation of row counts and
+   totals before vs. after, an idempotency check, approval? Can backfill runs
+   overlap the normal daily runs, and how do you prevent them stepping on each
+   other?
+5. **Business date vs. `ds`.** `{{ ds }}` is the UTC date by default. Do you
+   set the DAG's time zone to the business's (e.g. America/Chicago), or
+   convert inside the queries?
+6. **Is a bookmark design like mine used in production?** Known pitfalls? One
+   I found: dlt load ids are load *start* times, so two overlapping runs could
+   let the bookmark move past a slow load that committed later, skipping it
+   forever. I added `max_active_runs=1` and a single-slot pool. Is that the
+   usual answer, or is the bookmark normally keyed on commit time instead?

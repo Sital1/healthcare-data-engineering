@@ -343,6 +343,13 @@ services:
         echo
         /entrypoint airflow config list >/dev/null
         echo
+        # Single-slot pool shared by healthcare_pipeline and
+        # healthcare_idempotency_check: both move etl_control bookmarks, so their
+        # tasks must never interleave. Pools live in the metadata db, not in git,
+        # so create it here; `pools set` is an upsert, safe on every start.
+        echo "Ensuring pool healthcare_warehouse (1 slot)"
+        /entrypoint airflow pools set healthcare_warehouse 1 "One writer to the warehouse at a time (pipeline + idempotency check)"
+        echo
         echo "Files in shared volumes:"
         echo
         ls -la /opt/airflow/{logs,dags,plugins,config}
