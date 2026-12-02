@@ -189,15 +189,26 @@ with DAG(
         ),
     )
 
-    # Checks every RAW source table against sources.yml freshness (warn 12h /
-    # error 24h, keyed off the _dlt_load_id epoch). dbt exits non-zero when a
-    # source is past error_after, so this HARD-STOPS the pipeline on stale data
-    # -- no point transforming it. NOTE: a `baseline` DagRun adds no new load, so
-    # after ~24h with no real ingest this task will start failing; trigger a
-    # scenario / `replace` load, or append `|| true` here, to keep it green.
+    # Checks every RAW source table against sources.yml freshness (keyed off the
+    # _dlt_load_id epoch): member/enrollment/billing/assignment tables warn at
+    # 12h and error at 24h; reference tables (groups, plans, pcp_reference) only
+    # warn, after 30 days. dbt exits non-zero when a source is past error_after,
+    # so this HARD-STOPS the pipeline on stale data -- no point transforming it.
+    #
+    # Except on a `baseline` append run: it loads nothing by design, so after
+    # ~24h every source is "stale" and a failure would just repeat daily (Nov
+    # 19-30 2026). There the result is logged as a WARNING and the run carries
+    # on (dbt then finds nothing new and changes nothing). Scenario and replace
+    # runs still hard-stop.
     source_freshness = BashOperator(
         task_id="source_freshness",
-        bash_command=f"{DBT} source freshness {DBT_DIRS}",
+        bash_command=(
+            f"{DBT} source freshness {DBT_DIRS}"
+            "{% if params.scenario == 'baseline' and params.mode == 'append' %}"
+            " || echo 'WARNING: sources are stale, but this is a baseline run "
+            "(it loads nothing), so continuing.'"
+            "{% endif %}"
+        ),
     )
 
     dbt_staging = BashOperator(

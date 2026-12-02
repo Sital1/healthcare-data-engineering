@@ -249,13 +249,35 @@ def build_members(groups_df):
 # 4. ENROLLMENT
 # ---------------------------------------------------------------------------
 
-def build_enrollment(members_df, plans_df):
+def build_enrollment(members_df, plans_df, groups_df):
     member_ids = members_df["member_id"].unique().tolist()
     member_info = members_df.drop_duplicates("member_id").set_index("member_id")
     plan_ids = plans_df["plan_id"].tolist()
     cobra_plans = plans_df[plans_df["plan_type"].isin(["PPO","HMO"])]["plan_id"].tolist()
     ma_plans = plans_df[plans_df["plan_type"] == "Medicare Advantage"]["plan_id"].tolist()
     medicaid_plans = plans_df[plans_df["plan_type"] == "Medicaid Managed Care"]["plan_id"].tolist()
+
+    # An enrollment must not start before its plan or its group existed: a
+    # point-in-time join (enrollment effective_date against the plan's /
+    # group's validity) would otherwise find no version and the fact row would
+    # land on the dimension's Unknown row. Before this fix ~2.5k enrollments
+    # pointed at plans and ~2k at groups that did not exist yet on that date.
+    # pandas stores these as Timestamps; the span dates below are plain dates
+    plan_eff = {p: pd.Timestamp(d).date()
+                for p, d in zip(plans_df["plan_id"], plans_df["effective_date"])}
+    group_eff = {g: pd.Timestamp(d).date()
+                 for g, d in (groups_df.drop_duplicates("group_id")
+                              .set_index("group_id")["effective_date"].items())}
+
+    def pick_plan(candidates, on):
+        """A plan from `candidates` already in effect on `on`, and the date the
+        span can start (moved forward to the plan's effective_date in the rare
+        case none of the candidates existed yet)."""
+        live = [p for p in candidates if plan_eff[p] <= on]
+        if live:
+            return random.choice(live), on
+        p = min(candidates, key=lambda p: plan_eff[p])
+        return p, max(on, plan_eff[p])
 
     rows = []
     enrollment_counter = 1
@@ -278,23 +300,28 @@ def build_enrollment(members_df, plans_df):
         n_spans = random.choices([1, 2, 3, 4], weights=[0.55, 0.25, 0.12, 0.08])[0]
 
         span_start = rand_date(date(2019, 1, 1), date(2022, 6, 1))
+        # coverage can't start before the member's employer group existed
+        g_eff = group_eff.get(mrow.get("group_id"))
+        if g_eff is not None and span_start < g_eff:
+            span_start = g_eff
 
         for span in range(n_spans):
             eid = f"ENR{enrollment_counter:09d}"
             enrollment_counter += 1
 
-            # Plan selection logic
+            eff = span_start
+
+            # Plan selection logic: only plans already in effect on `eff`
             if has_medicare and random.random() > 0.3 and ma_plans:
-                plan_id = random.choice(ma_plans)
+                plan_id, eff = pick_plan(ma_plans, eff)
                 coverage_type = "Medicare Advantage"
             elif has_medicaid and random.random() > 0.4 and medicaid_plans:
-                plan_id = random.choice(medicaid_plans)
+                plan_id, eff = pick_plan(medicaid_plans, eff)
                 coverage_type = "Medicaid"
             else:
-                plan_id = random.choice(plan_ids)
+                plan_id, eff = pick_plan(plan_ids, eff)
                 coverage_type = "Commercial"
 
-            eff = span_start
             # typical plan year
             term_days = random.choices(
                 [364, 182, 90, 730],
@@ -312,11 +339,12 @@ def build_enrollment(members_df, plans_df):
             is_cobra = False
             cobra_start = None
             cobra_end = None
-            if random.random() < 0.06 and cobra_plans:
+            live_cobra = [p for p in cobra_plans if plan_eff[p] <= eff]
+            if random.random() < 0.06 and live_cobra:
                 is_cobra = True
                 cobra_start = term
                 cobra_end = cobra_start + timedelta(days=random.choice([60, 90, 180]))
-                plan_id = random.choice(cobra_plans)
+                plan_id = random.choice(live_cobra)
                 coverage_type = "COBRA"
 
             # Dependent aging out at 26
@@ -367,7 +395,7 @@ def build_enrollment(members_df, plans_df):
                 rows.append({
                     "enrollment_id": eid2,
                     "member_id": mid,
-                    "plan_id": random.choice(plan_ids),
+                    "plan_id": random.choice([p for p in plan_ids if plan_eff[p] <= overlap_eff]),
                     "group_id": mrow.get("group_id"),
                     "coverage_type": "Commercial",
                     "effective_date": overlap_eff,
@@ -396,13 +424,16 @@ def build_enrollment(members_df, plans_df):
     orphan_members = [f"MBR_ORPHAN_{i:04d}" for i in range(25)]
     orphan_rows = []
     for om in orphan_members:
+        # Only the MEMBER is the intentional orphan; its plan and group are real
+        # and in effect on the date, so the orphan shows up on dim_member alone.
+        o_eff = rand_date(date(2020, 1, 1), date(2023, 1, 1))
         orphan_rows.append({
             "enrollment_id": f"ENR{enrollment_counter:09d}",
             "member_id": om,
-            "plan_id": random.choice(plan_ids),
-            "group_id": f"GRP{random.randint(1,200):05d}",
+            "plan_id": random.choice([p for p in plan_ids if plan_eff[p] <= o_eff]),
+            "group_id": random.choice([g for g, d in group_eff.items() if d <= o_eff]),
             "coverage_type": "Commercial",
-            "effective_date": rand_date(date(2020, 1, 1), date(2023, 1, 1)),
+            "effective_date": o_eff,
             "termination_date": None,
             "transaction_date": rand_date(date(2020, 1, 1), date(2023, 1, 1)),
             "is_retro_enrollment": False,
@@ -606,7 +637,7 @@ def main():
     write_parquet(members, "members")
 
     print("Building enrollment...")
-    enrollment = build_enrollment(members, plans)
+    enrollment = build_enrollment(members, plans, groups)
     write_parquet(enrollment, "enrollment")
 
     print("Building premium_billing (this may take a moment)...")

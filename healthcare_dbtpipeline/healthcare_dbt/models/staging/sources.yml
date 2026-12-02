@@ -17,12 +17,28 @@ sources:
       loaded_at_field: "to_timestamp(split_part(_dlt_load_id, '.', 1)::double precision)"
     tables:
       - name: enrollment
-      - name: groups
       - name: members
       - name: pcp_assignment
-      - name: plans
-      - name: pcp_reference
       - name: premium_billing
+
+      # Reference data: groups, plans and providers are loaded from the base
+      # files and change rarely; no daily feed reloads them. A 24h error would
+      # fail every run, so they only WARN, after 30 days without a load.
+      - name: groups
+        config:
+          freshness:
+            warn_after: {count: 30, period: day}
+            error_after: null
+      - name: plans
+        config:
+          freshness:
+            warn_after: {count: 30, period: day}
+            error_after: null
+      - name: pcp_reference
+        config:
+          freshness:
+            warn_after: {count: 30, period: day}
+            error_after: null
       - name: _dlt_loads
         # dlt bookkeeping table -- no _dlt_load_id column (its column is load_id),
         # and it is not source data. `freshness: null` fully excludes it from
