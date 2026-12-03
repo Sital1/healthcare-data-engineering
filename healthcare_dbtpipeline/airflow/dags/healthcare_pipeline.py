@@ -4,6 +4,9 @@ Healthcare enrollment ELT pipeline.
     ingest_raw -> validate_raw -> source_freshness
       -> dbt_staging -> test_staging -> dbt_core -> test_core
 
+The reporting marts (models/marts/reporting) are NOT built here: they are
+rebuilt once a month for complete months by healthcare_marts_monthly.
+
 ingest_raw / validate_raw run the `ingest` package from its own venv
 (/home/airflow/ingest_venv, see airflow/Dockerfile); the four dbt tasks run dbt
 from /home/airflow/dbt_venv. Both packages are on read-only bind mounts.
@@ -226,9 +229,12 @@ with DAG(
         bash_command=f"{DBT} run {DBT_DIRS} --select marts.core",
     )
 
+    # --indirect-selection cautious: only tests whose inputs are ALL core models.
+    # assert_marts_reconcile_to_facts also reads the reporting marts, which are
+    # built by the monthly DAG (healthcare_marts_monthly), not here.
     test_core = BashOperator(
         task_id="test_core",
-        bash_command=f"{DBT} test {DBT_DIRS} --select marts.core",
+        bash_command=f"{DBT} test {DBT_DIRS} --select marts.core --indirect-selection cautious",
     )
 
     (

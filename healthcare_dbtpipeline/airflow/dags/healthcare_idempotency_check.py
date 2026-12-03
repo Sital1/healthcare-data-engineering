@@ -107,7 +107,8 @@ with DAG(
 
     test_core = BashOperator(
         task_id="test_core",
-        bash_command=f"{DBT} test {DBT_DIRS} --select marts.core",
+        # cautious: core-only tests (the mart reconciliation test is not replayed here)
+        bash_command=f"{DBT} test {DBT_DIRS} --select marts.core --indirect-selection cautious",
     )
 
     # Runs even if the replay or the tests failed, so every check records its

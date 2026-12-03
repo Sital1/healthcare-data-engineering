@@ -285,6 +285,53 @@ Rebuild `mart_enrollment_summary` and `mart_billing_summary` as dbt models.
 - Marts: `table` or `view` depending on query frequency
 - Add generic tests on the mart models: `not_null` on grain columns, row count checks
 
+**Built 2026-12-02** (`models/marts/reporting/`), **rebuilt monthly in full**:
+
+| Model | Grain | Materialization |
+|---|---|---|
+| `mart_enrollment_monthly` | month × plan_key × group_key × coverage_type | table |
+| `mart_billing_monthly` | billing month × plan_key × group_key | table |
+| `mart_billing_summary` | as above + `prev_month_premium`, `mom_change_pct` | view |
+
+Decisions (user's): **as-it-was** attributes (group by the plan / group
+version on the enrollment); **full rebuild of complete months only, on the
+1st of each month, in its own DAG** (`healthcare_marts_monthly`, `0 8 1 * *`,
+`dbt_marts → test_marts`, same `healthcare_warehouse` pool). The daily
+pipeline no longer builds marts.
+
+*History:* first built incremental by month (delete+insert on `month`,
+months chosen by fact rows newer than the mart's last build; proven identical
+to a full rebuild). Switched the same day to a monthly full rebuild: simpler
+(no month-finding logic), every past month is recomputed so late data and
+corrections are always reflected, and ~1 s at this size.
+
+*Report boundary:* `macros/report_end_date.sql`. The DAG passes
+`--vars '{"report_end": "..."}'` = last day of the month before the run's
+`data_interval_end` (run on 2027-01-01 → 2026-12-31; a manual trigger on
+2026-12-02 → 2026-11-30; overridable with the `report_end` param). The same
+var goes to `dbt run` and `dbt test`, so the models and the reconciliation
+test share one boundary and re-running a month reproduces its report. Without
+the var (a by-hand run) it falls back to the end of the previous month.
+
+How it differs from Month 1's marts:
+- **No calendar drift.** Month 1 read `is_active` / duration / gap flags
+  frozen into the fact. Here measures are taken on each **month's last day**
+  (`active_at_month_end`, `new_enrollments`, `terminations`, active COBRA /
+  dual / on-Unknown), so a month's numbers depend only on the data.
+- **Billing gets plan / group via its enrollment** (`fact_billing.enrollment_id`
+  → `fact_enrollment`): a fact-to-fact join that belongs in a mart.
+- **Unknown rows instead of "unresolved key" counts:** totals reconcile.
+
+*Tests:* grain uniqueness and not_null, value ranges, and singular test
+`assert_marts_reconcile_to_facts` (billing rows, premium total and started
+enrollments through report_end must equal the facts; error). `test_core`
+uses `--indirect-selection cautious` so it never runs the mart test.
+*Verified 2026-12-02:* monthly DAG run → report_end 2026-11-30, enrollment
+months 2019-01..2026-11, billing 2019-01..2024-12, 12/12 tests pass.
+`report_end` DAG param is optional (`type: ["null","string"]`, `YYYY-MM-DD`
+pattern): empty = previous month end, a malformed date is rejected before the
+run. **Step 3.2 done.** New DAGs start paused: unpause
+`healthcare_marts_monthly` for the monthly schedule.
 ---
 
 ## Phase 4: Airflow (Week 3)
@@ -642,7 +689,7 @@ same "stop vs. flag" question for duplicate rows.
 - [x] Snowflake + dbt connected and `dbt debug` green
 - [x] 7 staging models with sources.yml
 - [x] Generic tests on all staging models
-- [~] At least 3 custom singular tests — **1 of 3 (2026-11-18):** `assert_dim_member_timeline_valid` (dim_member timeline integrity). Everything else moved to generic `dbt_utils` tests in August; 2 more still to find.
+- [~] At least 3 custom singular tests — **2 of 3:** `assert_dim_member_timeline_valid` (2026-11-18) and `assert_marts_reconcile_to_facts` (2026-12-02). The duplicate halting test would be the third.
 - [~] ~~Snapshots for at least 2 dimension tables~~ — dropped `dbt snapshot` entirely in favor of hand-rolled SCD2 (see Step 2.8) for a genuinely append-only raw layer and fully custom/debuggable comparison logic. All 4 dimensions (`dim_member`, `dim_group`, `dim_plan`, `dim_provider`) do this, more than the original "2 dimension tables" ask — arguably exceeds the spirit of the deliverable even though it doesn't literally use `dbt snapshot`.
 - [ ] 1 seed table used in a model — `state_codes` earmarked (Step 2.9), tabled for now (2026-08-25); currently a `dbt_project.yml` var as a stopgap
 - [x] Incremental model for `fact_enrollment` — done, plus `fact_pcp_assignment`/`fact_billing` (not in the original ask) using the same pattern
