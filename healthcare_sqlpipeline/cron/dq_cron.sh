@@ -4,7 +4,7 @@
 # Add to crontab with: crontab -e
 #
 # Crontab entry:
-# 40 12 * * * /Users/sitalsitoula/Desktop/dataeng/cron/dq_cron.sh >> /Users/sitalsitoula/Desktop/dataeng/dq_cron.log 2>&1
+# 40 12 * * * /path/to/repo/healthcare_sqlpipeline/cron/dq_cron.sh >> /path/to/repo/dq_cron.log 2>&1
 
 PGPASSWORD=pipeline /opt/homebrew/opt/libpq/bin/psql \
     -h localhost \

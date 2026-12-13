@@ -115,7 +115,7 @@ x-airflow-common:
     # It needs no container-specific edit: its host/port come from the
     # HEALTHCARE_PG_* env vars set above.
     - ../healthcare_dbt:/opt/airflow/dbt
-    - /Users/sitalsitoula/.dbt/profiles.yml:/home/airflow/.dbt/profiles.yml:ro
+    - ${HOME}/.dbt/profiles.yml:/home/airflow/.dbt/profiles.yml:ro
     # ingest package: the code (PYTHONPATH'd by the DAG's ingest tasks), its dlt
     # creds (.dlt/secrets.toml found via cwd=/opt/airflow), and the base parquet.
     # All read-only; the writable scratch is the named volume below.
