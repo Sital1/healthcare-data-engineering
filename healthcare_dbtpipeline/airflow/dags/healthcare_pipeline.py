@@ -10,21 +10,22 @@ rebuilt once a month for complete months by healthcare_marts_monthly.
 ingest_raw / validate_raw run the `ingest` package from its own venv
 (/home/airflow/ingest_venv, see airflow/Dockerfile); the four dbt tasks run dbt
 from /home/airflow/dbt_venv. Both packages are on read-only bind mounts.
-ingest_raw runs the `baseline` scenario for now -- it emits no batch and just
-surfaces the last committed load_id; Phase B turns the scenario into a DAG param.
+What ingest_raw loads is set by the DAG params (see `params` below). A
+scheduled run uses the defaults, scenario=baseline + mode=append: it emits no
+batch and just surfaces the last committed load_id, so dbt finds nothing new.
+Trigger with a scenario to simulate real activity.
 
 Test placement matters:
   - test_staging runs BEFORE dbt_core. The stg_* views are filtered to loads the
     dimensions have not consumed yet; once dbt_core runs, each dim advances its
     etl_control watermark and the views go empty. Testing staging after core would
     assert against zero rows -- a false green.
-  - test_core runs AFTER dbt_core. It checks the point-in-time fact->dim joins.
-    It currently FAILS on the error-severity member_key / provider_key tests
-    (diagnosed 2026-08-25: seeded MBR_ORPHAN_* / PCP_INVALID_* references, plus
-    the not-yet-built "Unknown member" placeholder row). That red is the real
-    state of the data, and nothing downstream depends on it yet. Flip those two
-    tests to severity: warn in models/marts/core/schema.yml if a green run is
-    needed before the placeholder work is done.
+  - test_core runs AFTER dbt_core. It checks the point-in-time fact->dim joins
+    and the dim_member timeline. Facts whose member/plan/group/provider has no
+    dimension row point at that dimension's Unknown row ('-1'), so they never
+    fail the key tests; a separate warn-severity test counts them (the seeded
+    MBR_ORPHAN_* / PCP_INVALID_* references), which is why a green run still
+    shows a few WARNs.
 """
 
 from __future__ import annotations
@@ -66,11 +67,7 @@ def alert_on_failure(context: dict) -> None:
     Fires once per task that ends in `failed` -- i.e. only after all retries are
     exhausted (intermediate attempts end in `up_for_retry`, not `failed`).
 
-    Log-only for now. Step 4.3b swaps the body for an INSERT into
-    dbt_ssitoula.dbt_run_log once psycopg2 (or an Airflow Postgres connection
-    pointed at the warehouse, not at Airflow's own metadata db) is available in
-    the scheduler env -- the callback runs in the scheduler process, which
-    today has neither.
+    Log-only for now; step 4.3b replaces it with a real notification.
     """
     ti = context["task_instance"]
     exc = context.get("exception")
@@ -89,17 +86,21 @@ def alert_on_failure(context: dict) -> None:
 
 
 default_args = {
-    # Transient failures (warehouse resuming, network blip, lock) self-heal.
+    # Transient failures (warehouse restarting, network blip, lock) self-heal.
     # A real bug still fails 4x then stops -- retries don't fix bad SQL / bad data.
     "retries": 3,
-    # Exponential backoff: waits ~1m, then 2m, then 4m between the 3 retries,
-    # capped at max_retry_delay. Avoids hammering a system that is already struggling.
-    "retry_delay": timedelta(seconds=1),
+    # Exponential backoff: waits ~1m, then ~2m, then ~4m between the 3 retries
+    # (Airflow adds some jitter), capped at max_retry_delay. Avoids hammering a
+    # system that is already struggling. A real failure therefore takes ~7 min
+    # to reach `failed`; for fast iteration on a known-bad scenario, trigger it
+    # and mark the task failed in the UI instead of shortening this.
+    "retry_delay": timedelta(minutes=1),
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=10),
     # Fires only when a task has exhausted all retries and is truly `failed`.
     "on_failure_callback": alert_on_failure,
-    # Single-slot pool shared with healthcare_idempotency_check: both DAGs move
+    # Single-slot pool shared by every task that writes to the warehouse (this
+    # DAG, marts, idempotency, backfill, reset): several of them move
     # etl_control bookmarks, so their tasks must never interleave.
     "pool": "healthcare_warehouse",
 }
