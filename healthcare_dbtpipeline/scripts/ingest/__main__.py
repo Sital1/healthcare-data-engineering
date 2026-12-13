@@ -203,7 +203,7 @@ def cmd_idempotency(a: argparse.Namespace) -> int:
     if a.step == "rewind":
         return idem.rewind(idem.parse_models(a.models), a.mode, a.loads_back)
     if a.step == "compare":
-        return idem.compare(a.check_id)
+        return idem.compare(a.check_id, report_only=a.report_only)
     return idem.cleanup(a.check_id)
 
 
@@ -261,6 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", choices=["full", "partial", "none"], default="full")
     sp.add_argument("--loads-back", type=int, default=3,
                     help="mode=partial: replay this many newest committed loads")
+    sp.add_argument("--report-only", action="store_true",
+                    help="compare: report differences but exit 0 (backfills)")
     sp.set_defaults(func=cmd_idempotency)
     return p
 

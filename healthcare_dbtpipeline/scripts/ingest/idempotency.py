@@ -150,7 +150,12 @@ def _diff_rows(model: str) -> int:
     return int(r[0]["n"])
 
 
-def compare(check_id: str) -> int:
+def compare(check_id: str, report_only: bool = False) -> int:
+    """Compare each snapshotted model with its state now.
+
+    report_only (backfills): a bug-fix backfill is SUPPOSED to change data, so
+    differences are reported, not failed on. passed = unchanged.
+    """
     runs = query(
         f"SELECT model, mode, rows_before, fp_before, bookmark_before "
         f"FROM {SCHEMA}.check_runs WHERE check_id = %(c)s ORDER BY model", c=check_id,
@@ -178,6 +183,10 @@ def compare(check_id: str) -> int:
                  r["bookmark_before"], bm, diff)
         if not ok:
             failed.append(m)
+    if report_only:
+        log.info("BACKFILL REPORT: %d of %d models changed %s. Pre-backfill copies are kept "
+                 "in schema %s for review or restore.", len(failed), len(runs), failed, SCHEMA)
+        return 0
     if failed:
         log.error("IDEMPOTENCY CHECK FAILED for %s (mode=%s). The pre-replay copies are "
                   "kept in schema %s for diffing / restore.", failed, runs[0]["mode"], SCHEMA)

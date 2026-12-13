@@ -396,7 +396,7 @@ run. **Step 3.2 done.** New DAGs start paused: unpause
 3. Observe: Airflow creates one DagRun per day, runs them in parallel (or series per config)
 4. Verify Snowflake row counts are unchanged after the backfill
 
-**Built 2026-11-30 — idempotency proven, backfill DAG still to do.**
+**Built 2026-11-30 — idempotency proven. Backfill built 2026-12-12, for `dim_member` only (see the end of this step).**
 
 *Why the original steps above don't apply as written:* Airflow's backfill is
 **date-based** (one DAG run per logical date), but this pipeline's dbt models
@@ -437,14 +437,43 @@ selection by arrival means late data of any age is picked up.
 *Result:* all three variants pass on all 7 models with 0 differing rows,
 including a partial replay run right after new and changed records were
 loaded (5 passing checks recorded on 2026-11-30). `dim_plan` / `dim_group` /
-`dim_provider` pass too, but only because plans, groups and providers have
-loaded once; their close-and-append design would regress on a partial replay
-of a later correction.
+`dim_provider` pass too, and a plain replay (same logic) is safe for them:
+staging keeps the newest copy of each id, which is what their open version
+already holds. *(Corrected 2026-12-12: this used to say they "would regress
+on a partial replay".)* Their real limit is a **logic-fix** backfill: they
+only compare the open version, so a corrected value is recorded as a new
+version starting today, and closed versions keep the old values. Repairing
+their history needs a `--full-refresh` (approximate dates) or a rebuild-from-
+history redesign like `dim_member`'s.
 
-*Still to do:* a `healthcare_backfill` DAG reusing the same rewind/snapshot
-pieces, but **reporting** before/after differences instead of failing on them
-(a bug-fix backfill is supposed to change data). Optionally schedule the
-idempotency check weekly (e.g. Sunday 03:00).
+*Backfill, built 2026-12-12 (`dim_member` only; POC scope):*
+`dags/healthcare_backfill_member.py`, manual, params `mode` (`full` |
+`partial`) and `loads_back`:
+`snapshot_before` (dim_member + the 3 facts) → `rewind_dim_member` (only its
+bookmark) → `dbt_backfill` (`--select stg_members "dim_member+,marts.core"`:
+redeploys the staging view so a staging fix takes effect, rebuilds dim_member,
+runs the facts only so their re-point pre-hook follows the rebuilt keys; fact
+bookmarks are not rewound) → `test_core` → `report` (`ingest idempotency
+compare --report-only`: differences are reported, not failed on) and a
+`watcher` (`one_failed`) so a failed rebuild still fails the run. Pre-backfill
+copies stay in schema `idempotency` for review or restore.
+
+Use `mode=full` after a bug fix: `dim_member` rebuilds only members that have
+rows in the replayed loads, so `partial` would fix just the recent ones.
+`loads_back` counts entries in `raw._dlt_loads`, which keeps loads whose rows
+a `--refresh` reload dropped; asking for more loads than exist falls back to
+a full replay.
+
+*Demonstrated 2026-12-13:* planted `UPPER(TRIM(city))` in `stg_members` →
+backfill: `dim_member` 994 rows changed, the 3 facts 0 → reverted the bug →
+backfill: 994 rows changed back → backfill again: `0 of 4 models changed`.
+Lesson found on the way: the first version did not redeploy `stg_members`
+(dbt only rebuilds a view that is selected), so a staging fix silently had no
+effect; and a failed `dbt_backfill` left the run green because `report`
+(`all_done`) was its last task, and left dim_member's bookmark rewound (safe:
+the next run rebuilds it from raw).
+
+*Optional:* schedule the idempotency check weekly (e.g. Sunday 03:00).
 
 ---
 
@@ -698,7 +727,7 @@ same "stop vs. flag" question for duplicate rows.
 - [ ] Airflow DAG running the full pipeline — **starting now (2026-08-25)**
 - [ ] Retry + SLA config on the DAG — not started
 - [ ] At least 2 failure scenarios tested — not started; late-arriving-record scenario has a known design gap already identified (see Phase 5 below)
-- [ ] Backfill demonstrated and verified idempotent — not started, though the control-table watermark mechanism (Step 2.7) is specifically what makes this possible: rewind `etl_control.last_load_id` to an earlier point, rerun
+- [x] Backfill demonstrated and verified idempotent — idempotency check (2026-11-30, all 7 models, 0 differing rows) and a `dim_member` bug-fix backfill (2026-12-13: a planted staging bug applied to 994 rows, reverted, then 0 changes on a rerun). Rewinding `etl_control.last_load_id` is the mechanism. See Step 4.4
 - [ ] README explaining architecture decisions — not started (this file + project memory are the record so far, not yet distilled into a README)
 
 **Point-in-time join test results (2026-08-25) — real, diagnosed, not a pipeline bug:**
